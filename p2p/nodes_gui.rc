@@ -1,0 +1,5 @@
+#include "resource.h"
+
+IDB_PROGRAM_BLE RCDATA "img\\bl.jpg"
+IDB_PROGRAM_LAN RCDATA "img\\lan.jpg"
+IDB_PROGRAM_RELAY RCDATA "img\\vpn.jpg"

@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2P2 Seed</title>
+<style>
+:root{color-scheme:light dark;font-family:Arial,sans-serif;}
+body{margin:0;padding:24px;line-height:1.45;background:#f6f7f9;color:#1f2328;}
+main{max-width:920px;margin:0 auto;}
+section{margin:16px 0;padding:16px;border:1px solid #d0d7de;background:#fff;border-radius:8px;}
+h1{font-size:28px;margin:0 0 16px;}h2{font-size:18px;margin:0 0 10px;}
+code,pre{font-family:Consolas,monospace;}pre{overflow:auto;white-space:pre-wrap;}
+a.button,button.button{display:inline-block;padding:10px 14px;background:#0969da;color:#fff;text-decoration:none;border:0;border-radius:6px;cursor:pointer;}
+button.button:disabled{background:#8c959f;color:#fff;}
+.muted{color:#57606a;}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;}
+.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
+.artifact{border-top:1px solid #d0d7de;padding:12px 0;}.artifact:first-child{border-top:0;padding-top:0;}
+.kv{display:grid;grid-template-columns:90px 1fr;gap:4px 10px;margin:8px 0;}
+@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3;}section{background:#161b22;border-color:#30363d}.artifact{border-color:#30363d}.muted{color:#8b949e}}
+</style>
+</head>
+<body>
+<main>
+<h1>2P2 Seed</h1>
+<section><h2>Bootstrap contacts</h2><div class="actions">
+<button class="button" id="bootstrap-download" type="button">Download bootstrap.dat</button>
+<span id="bootstrap-status" class="muted">Automatic download starts in 8 seconds.</span>
+</div></section>
+<section><h2>This device</h2><div class="grid">
+<div>OS: <code id="os">detecting</code></div>
+<div>Architecture: <code id="arch">detecting</code></div>
+</div></section>
+<section><h2>Search</h2><div id="status" class="muted">Preparing bootstrap scan...</div></section>
+<section><h2>Recommended binary</h2><div id="candidate" class="muted">Searching...</div></section>
+<section><h2>All artifacts</h2><div id="all-artifacts" class="muted">Waiting for bootstrap responses...</div></section>
+<section><h2>Bootstrap nodes</h2><pre id="bootstrap"></pre></section>
+<section><h2>Seed data</h2><pre id="raw"></pre></section>
+</main>
+<script id="seed-data" type="application/json">
+{
+  "network": "2p2",
+  "version": "1",
+  "bootstrap_nodes": [
+    {
+      "node_id": "7b1fe7d7b92e02d9d5fae6d288fa7250",
+      "ip": "212.90.35.163",
+      "port": 40127,
+      "http_port": 40227,
+      "endpoint": "212.90.35.163:40127",
+      "seed_url": "http://212.90.35.163:40227/seed.html",
+      "bootstrap_json_url": "http://212.90.35.163:40227/bootstrap.json"
+    },
+    {
+      "node_id": "94c978be9b7941cdd163fa7f8c54702f",
+      "ip": "192.168.1.104",
+      "port": 40127,
+      "http_port": 40227,
+      "endpoint": "192.168.1.104:40127",
+      "seed_url": "http://192.168.1.104:40227/seed.html",
+      "bootstrap_json_url": "http://192.168.1.104:40227/bootstrap.json"
+    }
+  ],
+  "artifacts": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "name": "nodes_gui.exe",
+      "version": "0.1",
+      "hash": "windows_x64_nodes_gui.exe_658944",
+      "url": "/museum/windows_x64_nodes_gui.exe_658944",
+      "size": 658944
+    },
+    {
+      "os": "windows",
+      "arch": "x64",
+      "name": "nodes_gui.exe",
+      "version": "0.1",
+      "hash": "windows_x64_nodes_gui.exe_666624",
+      "url": "/museum/windows_x64_nodes_gui.exe_666624",
+      "size": 666624
+    },
+    {
+      "os": "windows",
+      "arch": "x64",
+      "name": "nodes_gui.exe",
+      "version": "0.1",
+      "hash": "windows_x64_nodes_gui.exe_664576",
+      "url": "/museum/windows_x64_nodes_gui.exe_664576",
+      "size": 664576
+    },
+    {
+      "os": "windows",
+      "arch": "x64",
+      "name": "nodes_gui.exe",
+      "version": "0.1",
+      "hash": "windows_x64_nodes_gui.exe_670208",
+      "url": "/museum/windows_x64_nodes_gui.exe_670208",
+      "size": 670208
+    }
+  ]
+}
+
+</script>
+<script>
+const seedData=JSON.parse(document.getElementById('seed-data').textContent);
+const timeoutMs=2500;
+let autoDownloadTimer=null;
+let autoDownloadHash='';
+let bootstrapAutoTimer=null;
+
+function detectOS(){
+  const ua=navigator.userAgent.toLowerCase();
+  const p=(navigator.platform||'').toLowerCase();
+  const vendor=(navigator.vendor||'').toLowerCase();
+  if(/android/.test(ua))return 'android';
+  if(/win/.test(p)||/windows/.test(ua))return 'windows';
+  if(/linux/.test(p)||/linux/.test(ua))return 'linux';
+  if(/mac/.test(p)||/macintosh|mac os/.test(ua)||/apple/.test(vendor))return 'macos';
+  return 'unknown';
+}
+
+function detectArch(){
+  const ua=navigator.userAgent.toLowerCase();
+  const p=(navigator.platform||'').toLowerCase();
+  const uaData=(navigator.userAgentData&&navigator.userAgentData.platform?String(navigator.userAgentData.platform).toLowerCase():'');
+  const s=ua+' '+p+' '+uaData;
+  if(/arm64|aarch64/.test(s))return 'arm64';
+  if(/armv7|armv6| arm|linux arm/.test(s))return 'arm';
+  if(/wow64|win64|x86_64|x64|amd64/.test(s))return 'x64';
+  if(/i686|i386|x86/.test(s))return 'x86';
+  return 'unknown';
+}
+
+function endpoint(node){
+  return node.endpoint||`${node.ip||'unknown'}:${node.port||0}`;
+}
+
+function bootstrapDatText(){
+  return (seedData.bootstrap_nodes||[])
+    .filter(node=>node.node_id&&node.ip&&node.port)
+    .map(node=>`${node.node_id} ${node.ip}:${node.port}`)
+    .join('\n')+'\n';
+}
+
+function bootstrapDatUrl(){
+  if(location.protocol==='http:'||location.protocol==='https:'){
+    return `/bootstrap.dat?t=${Date.now()}`;
+  }
+  const blob=new Blob([bootstrapDatText()],{type:'text/plain;charset=utf-8'});
+  return URL.createObjectURL(blob);
+}
+
+function downloadBootstrapDat(manual=false){
+  const link=document.createElement('a');
+  const url=bootstrapDatUrl();
+  link.href=url;
+  link.download='bootstrap.dat';
+  link.style.display='none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  if(url.startsWith('blob:'))setTimeout(()=>URL.revokeObjectURL(url),1000);
+  document.getElementById('bootstrap-status').textContent=
+    manual?'bootstrap.dat download started.':'bootstrap.dat automatic download started.';
+}
+
+function scheduleBootstrapDatDownload(){
+  if(bootstrapAutoTimer)clearTimeout(bootstrapAutoTimer);
+  bootstrapAutoTimer=setTimeout(()=>downloadBootstrapDat(false),8000);
+}
+
+function bootstrapUrls(node){
+  const urls=[];
+  if(node.bootstrap_json_url)urls.push(node.bootstrap_json_url);
+  if(node.ip&&node.http_port)urls.push(`http://${node.ip}:${node.http_port}/bootstrap.json`);
+  if(node.ip)urls.push(`http://${node.ip}:40227/bootstrap.json`);
+  return [...new Set(urls)];
+}
+
+function resolveArtifactUrl(url, source){
+  if(!url)return '';
+  try{
+    if(/^https?:\/\//i.test(url))return url;
+    if(source&&/^https?:\/\//i.test(source))return new URL(url,source).href;
+    return url;
+  }catch(e){
+    return url;
+  }
+}
+
+function normalizeArtifact(artifact, source){
+  return {
+    os: artifact.os||artifact.platform||'unknown',
+    arch: artifact.arch||artifact.architecture||'unknown',
+    name: artifact.name||'unnamed',
+    version: artifact.version||'unknown',
+    hash: artifact.hash||'',
+    size: Number(artifact.size||0),
+    url: resolveArtifactUrl(artifact.url||artifact.download_url||'',source),
+    source: source||'embedded'
+  };
+}
+
+function formatSize(bytes){
+  if(!bytes)return 'unknown';
+  const units=['B','KB','MB','GB'];
+  let size=bytes;
+  let unit=0;
+  while(size>=1024&&unit<units.length-1){size/=1024;unit++;}
+  return `${size.toFixed(unit?1:0)} ${units[unit]}`;
+}
+
+function artifactNode(artifact){
+  const root=document.createElement('div');
+  root.className='artifact';
+  const title=document.createElement('div');
+  title.innerHTML=`<strong>${artifact.name}</strong> <span class="muted">${artifact.os}/${artifact.arch}</span>`;
+  root.appendChild(title);
+  const kv=document.createElement('div');
+  kv.className='kv';
+  kv.innerHTML=
+    `<span class="muted">Version</span><code>${artifact.version}</code>`+
+    `<span class="muted">Size</span><code>${formatSize(artifact.size)}</code>`+
+    `<span class="muted">Hash</span><code>${artifact.hash||'unknown'}</code>`+
+    `<span class="muted">Source</span><code>${artifact.source}</code>`;
+  root.appendChild(kv);
+  if(artifact.url){
+    const link=document.createElement('a');
+    link.className='button';
+    link.href=artifact.url;
+    link.download=artifact.name||artifact.hash||'2p2-binary';
+    link.textContent='Download';
+    root.appendChild(link);
+  }else{
+    const button=document.createElement('button');
+    button.className='button';
+    button.disabled=true;
+    button.textContent='Download';
+    root.appendChild(button);
+  }
+  return root;
+}
+
+function scheduleAutoDownload(artifact){
+  if(autoDownloadTimer){
+    clearTimeout(autoDownloadTimer);
+    autoDownloadTimer=null;
+  }
+  autoDownloadHash='';
+  if(!artifact||!artifact.url)return;
+  autoDownloadHash=artifact.hash||artifact.url;
+  autoDownloadTimer=setTimeout(()=>{
+    if(autoDownloadHash!==(artifact.hash||artifact.url))return;
+    const link=document.createElement('a');
+    link.href=artifact.url;
+    link.download=artifact.name||artifact.hash||'2p2-binary';
+    link.style.display='none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  },10000);
+}
+
+function renderCandidate(artifact, autoDownload=false){
+  const box=document.getElementById('candidate');
+  box.textContent='';
+  if(!artifact){
+    if(autoDownload)scheduleAutoDownload(null);
+    box.className='muted';
+    box.textContent='No exact binary match found.';
+    return;
+  }
+  box.className='';
+  box.appendChild(artifactNode(artifact));
+  if(autoDownload)scheduleAutoDownload(artifact);
+}
+
+function renderAll(artifacts){
+  const box=document.getElementById('all-artifacts');
+  box.textContent='';
+  if(!artifacts.length){
+    box.className='muted';
+    box.textContent='No artifacts found in embedded data or bootstrap responses.';
+    return;
+  }
+  box.className='';
+  artifacts.forEach(a=>box.appendChild(artifactNode(a)));
+}
+
+function fetchJsonWithTimeout(url, ms){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),ms);
+  return fetch(url,{cache:'no-store',signal:controller.signal})
+    .then(response=>{
+      if(!response.ok)throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    })
+    .finally(()=>clearTimeout(timer));
+}
+
+async function scanBootstraps(nodes){
+  const status=document.getElementById('status');
+  const allArtifacts=(seedData.artifacts||[]).map(a=>normalizeArtifact(a,'embedded'));
+  let best=allArtifacts.find(a=>a.os===detectedOS&&a.arch===detectedArch)||null;
+
+  for(const node of nodes){
+    const urls=bootstrapUrls(node);
+    let loaded=false;
+    status.textContent=`Polling ${endpoint(node)}...`;
+
+    for(const url of urls){
+      try{
+        const data=await fetchJsonWithTimeout(url,timeoutMs);
+        const remoteArtifacts=(data.artifacts||[]).map(a=>normalizeArtifact(a,url));
+        allArtifacts.push(...remoteArtifacts);
+        if(!best){
+          best=remoteArtifacts.find(a=>a.os===detectedOS&&a.arch===detectedArch)||null;
+          if(best)renderCandidate(best);
+        }
+        loaded=true;
+        break;
+      }catch(e){
+        console.warn('bootstrap fetch failed',url,e);
+      }
+    }
+
+    if(!loaded){
+      console.warn('bootstrap unavailable',node);
+    }
+  }
+
+  if(!best){
+    best=allArtifacts.find(a=>a.os===detectedOS&&a.arch===detectedArch)||null;
+  }
+
+  status.textContent=`Search complete. Artifacts found: ${allArtifacts.length}.`;
+  renderCandidate(best,true);
+  renderAll(allArtifacts);
+}
+
+const detectedOS=detectOS();
+const detectedArch=detectArch();
+document.getElementById('os').textContent=detectedOS;
+document.getElementById('arch').textContent=detectedArch;
+document.getElementById('bootstrap-download').addEventListener('click',()=>downloadBootstrapDat(true));
+scheduleBootstrapDatDownload();
+
+const nodes=seedData.bootstrap_nodes||[];
+document.getElementById('bootstrap').textContent=
+  nodes.map(n=>`${n.node_id} p2p=${endpoint(n)} http=${n.http_port||40227}`).join('\n')||
+  'No bootstrap nodes found';
+document.getElementById('raw').textContent=JSON.stringify(seedData,null,2);
+
+renderCandidate((seedData.artifacts||[]).map(a=>normalizeArtifact(a,'embedded')).find(a=>a.os===detectedOS&&a.arch===detectedArch)||null);
+scanBootstraps(nodes);
+</script>
+</body>
+</html>

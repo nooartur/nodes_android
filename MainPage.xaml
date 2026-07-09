@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="nodes_android.MainPage"
+             BackgroundColor="#F7F8FA">
+    <ScrollView>
+        <VerticalStackLayout Padding="22" Spacing="14">
+            <Label Text="2P2 Node" FontSize="22" FontAttributes="Bold" TextColor="#17202A" />
+
+            <Border Stroke="#D8DEE6" StrokeThickness="1" BackgroundColor="#FFFFFF" Padding="14">
+                <VerticalStackLayout Spacing="10">
+                    <Grid ColumnDefinitions="72,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="8">
+                        <Label Text="Status:" FontAttributes="Bold" />
+                        <Label x:Name="NodeStatusLabel" Grid.Column="1" FontFamily="monospace" />
+
+                        <Label Text="NodeID:" Grid.Row="1" FontAttributes="Bold" VerticalOptions="Center" />
+                        <Button x:Name="NodeIdButton" Grid.Row="1" Grid.Column="1"
+                                Padding="2,0" HeightRequest="30" FontFamily="monospace" FontSize="11"
+                                HorizontalOptions="Fill"
+                                LineBreakMode="NoWrap" Clicked="OnCopyNodeIdClicked" />
+
+                        <Label Text="Port:" Grid.Row="2" FontAttributes="Bold" />
+                        <Label x:Name="PortLabel" Grid.Row="2" Grid.Column="1" FontFamily="monospace" />
+
+                        <Label Text="Bootstrap:" Grid.Row="3" FontAttributes="Bold" />
+                        <Label x:Name="BootstrapStatusLabel" Grid.Row="3" Grid.Column="1" FontFamily="monospace" />
+
+                        <Label Text="Seed URL:" Grid.Row="4" FontAttributes="Bold" />
+                        <Label x:Name="SeedUrlLabel" Grid.Row="4" Grid.Column="1"
+                               FontFamily="monospace" FontSize="11" LineBreakMode="TailTruncation" />
+                    </Grid>
+
+                    <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto,Auto"
+                          ColumnSpacing="8" RowSpacing="8" Margin="0,8,0,4">
+                        <Button Text="Service" Clicked="OnServiceClicked" />
+                        <Button Text="Chat" Grid.Column="1" Clicked="OnChatClicked" />
+                        <Button Text="Mail" Grid.Row="1" Clicked="OnMailClicked" />
+                        <Button Text="Programs" Grid.Row="1" Grid.Column="1" Clicked="OnProgramsClicked" />
+                        <Button Text="Files" Grid.Row="2" Clicked="OnFilesClicked" />
+                        <Button Text="Security" Grid.Row="2" Grid.Column="1" Clicked="OnSecurityClicked" />
+                    </Grid>
+
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="0,4,0,0">
+                        <Entry x:Name="CommandEntry" Placeholder="Command" Completed="OnRunCommand" />
+                        <Button Text="Run" Grid.Column="1" Clicked="OnRunCommand" />
+                    </Grid>
+                    <Label x:Name="ActionStatusLabel" FontSize="12" TextColor="#667085" />
+                </VerticalStackLayout>
+            </Border>
+
+            <Label Text="Log output" FontSize="16" FontAttributes="Bold" TextColor="#17202A" />
+            <Border Stroke="#D8DEE6" StrokeThickness="1" BackgroundColor="#FFFFFF" Padding="14">
+                <Label x:Name="EventsLabel" FontFamily="monospace" FontSize="12"
+                       TextColor="#17202A" LineBreakMode="WordWrap" MinimumHeightRequest="220" />
+            </Border>
+        </VerticalStackLayout>
+    </ScrollView>
+</ContentPage>
