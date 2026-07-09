@@ -15,7 +15,7 @@ internal static class NodeCryptoEnvelope
     private const int NonceSize = 12;
     private const int TagSize = 16;
 
-    public static NodePacket WrapOutbound(NodePacket packet)
+    public static NodePacket WrapOutbound(NodePacket packet, bool forceWeak = false)
     {
         if (!CanWrap(packet))
         {
@@ -23,6 +23,10 @@ internal static class NodeCryptoEnvelope
         }
 
         var peerState = NodeCryptoState.GetPeerState(packet.To);
+        if (forceWeak || IsRecoveryControl(packet))
+        {
+            peerState = WeakState(peerState);
+        }
         var nonce = RandomNumberGenerator.GetBytes(NonceSize);
         var key = DeriveSessionKey(packet.From, packet.To, nonce, peerState);
         var plaintext = NodePacketSerializer.SerializeBytes(packet);
@@ -45,11 +49,13 @@ internal static class NodeCryptoEnvelope
         return outer;
     }
 
-    public static NodePacket UnwrapInbound(NodePacket packet)
+    public static NodePacket UnwrapInbound(NodePacket packet) => UnwrapInboundResult(packet).Packet;
+
+    public static NodeCryptoUnwrapResult UnwrapInboundResult(NodePacket packet)
     {
         if (!IsEnvelope(packet))
         {
-            return packet;
+            return new NodeCryptoUnwrapResult(packet, false);
         }
 
         try
@@ -59,20 +65,20 @@ internal static class NodeCryptoEnvelope
             var ciphertext = Convert.FromBase64String(fields["ciphertext"]);
             var tag = Convert.FromBase64String(fields["tag"]);
             var peerState = NodeCryptoState.GetPeerState(packet.From);
-            var plaintext = DecryptWithFallback(packet, nonce, ciphertext, tag, peerState);
-            if (plaintext is null)
+            var decrypt = DecryptWithFallback(packet, nonce, ciphertext, tag, peerState);
+            if (decrypt.Plaintext is null)
             {
-                return packet;
+                return new NodeCryptoUnwrapResult(packet, decrypt.RecoveryRequired);
             }
 
-            var inner = NodePacketSerializer.Deserialize(plaintext);
+            var inner = NodePacketSerializer.Deserialize(decrypt.Plaintext);
             inner.FromIpFallback(packet);
-            return inner;
+            return new NodeCryptoUnwrapResult(inner, false);
         }
         catch (Exception ex) when (ex is FormatException or CryptographicException or KeyNotFoundException)
         {
             NodeState.AppendEvent($"CRYPTO_DECRYPT_FAIL from={packet.From} {ex.GetType().Name}");
-            return packet;
+            return new NodeCryptoUnwrapResult(packet, false);
         }
     }
 
@@ -84,6 +90,9 @@ internal static class NodeCryptoEnvelope
 
     private static bool IsEnvelope(NodePacket packet) =>
         packet.Category == EnvelopeCategory && packet.Type == EnvelopeType;
+
+    private static bool IsRecoveryControl(NodePacket packet) =>
+        packet.Category == "CONTROL" && packet.Type is "ACK_RECOVERY_REQUIRED" or "CRYPTO_REKEY";
 
     private static NodePacket BuildOuter(NodePacket inner) => new()
     {
@@ -130,7 +139,7 @@ internal static class NodeCryptoEnvelope
             KeySize);
     }
 
-    private static byte[]? DecryptWithFallback(
+    private static NodeCryptoDecryptResult DecryptWithFallback(
         NodePacket packet,
         byte[] nonce,
         byte[] ciphertext,
@@ -139,36 +148,44 @@ internal static class NodeCryptoEnvelope
     {
         if (TryDecrypt(packet, nonce, ciphertext, tag, peerState, out var plaintext))
         {
-            return plaintext;
+            return new NodeCryptoDecryptResult(plaintext, false);
         }
 
         if (!peerState.CurrentSecretExists)
         {
-            return null;
+            return new NodeCryptoDecryptResult(null, false);
         }
 
-        var weakState = peerState with
-        {
-            CurrentSecretExists = false,
-            LastWordHash = string.Empty,
-            SecretEpoch = 0
-        };
+        var weakState = WeakState(peerState);
 
         if (!TryDecrypt(packet, nonce, ciphertext, tag, weakState, out plaintext))
         {
-            return null;
+            return new NodeCryptoDecryptResult(null, false);
         }
 
         NodeState.AppendEvent($"SECURITY_FALLBACK weak_after_strong from={packet.From}");
         if (NodeCryptoState.EffectiveTopsecure(packet.From))
         {
+            var inner = NodePacketSerializer.Deserialize(plaintext);
+            if (inner.Category == "CONTROL" && inner.Type == "CRYPTO_REKEY")
+            {
+                return new NodeCryptoDecryptResult(plaintext, false);
+            }
+
             NodeState.AppendEvent($"ACK_RECOVERY_REQUIRED peer={packet.From} reason=weak_after_strong");
-            return null;
+            return new NodeCryptoDecryptResult(null, true);
         }
 
         NodeState.AppendEvent($"TOPSECURE_OFF_ACCEPTED_WEAK peer={packet.From}");
-        return plaintext;
+        return new NodeCryptoDecryptResult(plaintext, false);
     }
+
+    private static NodeCryptoPeerState WeakState(NodeCryptoPeerState peerState) => peerState with
+    {
+        CurrentSecretExists = false,
+        LastWordHash = string.Empty,
+        SecretEpoch = 0
+    };
 
     private static bool TryDecrypt(
         NodePacket packet,
@@ -266,3 +283,6 @@ internal static class NodeCryptoEnvelope
         if (inner.ListenPort == 0) inner.ListenPort = outer.ListenPort;
     }
 }
+
+internal sealed record NodeCryptoUnwrapResult(NodePacket Packet, bool RecoveryRequired);
+internal sealed record NodeCryptoDecryptResult(byte[]? Plaintext, bool RecoveryRequired);

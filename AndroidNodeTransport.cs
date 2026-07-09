@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace nodes_android;
@@ -580,6 +581,29 @@ internal static class AndroidNodeTransport
             return;
         }
 
+        if (packet.Category == "CONTROL" && packet.Type == "ACK_RECOVERY_REQUIRED")
+        {
+            var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            NodeCryptoState.SetRecoverySecret(packet.From, token);
+            var rekey = BuildPacket(packet.From, "CONTROL", "CRYPTO_REKEY", token, 1);
+            if (await ReplyPacketAsync(packet.From, rekey, cancellationToken, forceWeak: true))
+            {
+                NodeState.AppendEvent($"CRYPTO_REKEY_TX peer={packet.From}");
+            }
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "CRYPTO_REKEY")
+        {
+            var token = packet.Payload.Trim();
+            if (token.Length > 0)
+            {
+                NodeCryptoState.SetRecoverySecret(packet.From, token);
+                NodeState.AppendEvent($"CRYPTO_REKEY_RX peer={packet.From}");
+            }
+            return;
+        }
+
         if (NeedsAck(packet))
         {
             if (await ReplyPacketAsync(packet.From, BuildAck(packet), cancellationToken))
@@ -819,7 +843,8 @@ internal static class AndroidNodeTransport
     private static async Task<bool> ReplyPacketAsync(
         string targetNodeId,
         NodePacket packet,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceWeak = false)
     {
         var session = AndroidRouteManager.Find(targetNodeId);
         if (session is null || !session.IsConnected)
@@ -827,7 +852,7 @@ internal static class AndroidNodeTransport
             return false;
         }
 
-        await session.SendAsync(packet, cancellationToken);
+        await session.SendAsync(packet, cancellationToken, forceWeak);
         return true;
     }
 
@@ -1075,9 +1100,9 @@ internal sealed class NodeSession
         return waiter.Task;
     }
 
-    public async Task SendAsync(NodePacket packet, CancellationToken cancellationToken)
+    public async Task SendAsync(NodePacket packet, CancellationToken cancellationToken, bool forceWeak = false)
     {
-        packet = NodeCryptoEnvelope.WrapOutbound(packet);
+        packet = NodeCryptoEnvelope.WrapOutbound(packet, forceWeak);
         var packetBytes = NodePacketSerializer.SerializeBytes(packet);
         var frame = new byte[4 + packetBytes.Length];
         BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)packetBytes.Length);
@@ -1111,8 +1136,16 @@ internal sealed class NodeSession
 
                 var data = new byte[length];
                 await stream.ReadExactlyAsync(data, cancellationToken);
-                var packet = NodePacketSerializer.Deserialize(data);
-                await onPacket(this, NodeCryptoEnvelope.UnwrapInbound(packet), cancellationToken);
+                var wirePacket = NodePacketSerializer.Deserialize(data);
+                var unwrap = NodeCryptoEnvelope.UnwrapInboundResult(wirePacket);
+                if (unwrap.RecoveryRequired)
+                {
+                    await SendAsync(BuildRecoveryRequired(wirePacket), cancellationToken, forceWeak: true);
+                    SignalPacketWaiters(receivedPacket: true);
+                    continue;
+                }
+
+                await onPacket(this, unwrap.Packet, cancellationToken);
                 SignalPacketWaiters(receivedPacket: true);
             }
         }
@@ -1145,6 +1178,21 @@ internal sealed class NodeSession
             waiter.TrySetResult(receivedPacket);
         }
     }
+
+    private static NodePacket BuildRecoveryRequired(NodePacket original) => new()
+    {
+        Id = $"{AndroidNodeTransport.ActiveNodeId}_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Random.Shared.Next(100000, 999999)}",
+        Version = 2,
+        From = AndroidNodeTransport.ActiveNodeId,
+        To = original.From,
+        Category = "CONTROL",
+        Type = "ACK_RECOVERY_REQUIRED",
+        Timestamp = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+        Ttl = 1,
+        Hops = 0,
+        ListenPort = AndroidNodeTransport.ListenPort,
+        Payload = "weak_after_strong"
+    };
 }
 
 internal sealed record NodeActionResult(bool Success, string Message);

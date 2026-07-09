@@ -80,6 +80,28 @@ internal static class NodeCryptoState
         return Status(peerId);
     }
 
+    public static string SetRecoverySecret(string peerId, string word)
+    {
+        peerId = NormalizePeer(peerId);
+        if (!IsValidNodeId(peerId) || word.Length == 0) return "invalid recovery secret";
+
+        lock (FileLock)
+        {
+            var state = Load();
+            var peer = state.GetPeer(peerId) with
+            {
+                SecretEpoch = 1,
+                CurrentSecretExists = true,
+                LastWordHash = Sha256Hex(WordDomain + "\0" + word),
+                BlockedUntil = 0
+            };
+            Save(state.Upsert(peer));
+        }
+
+        NodeState.AppendEvent($"CRYPTO_RECOVERY_SECRET peer={peerId}");
+        return Status(peerId);
+    }
+
     public static bool EffectiveTopsecure(string peerId)
     {
         peerId = NormalizePeer(peerId);
