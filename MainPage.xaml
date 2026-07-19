@@ -5,11 +5,9 @@
              BackgroundColor="#F7F8FA">
     <ScrollView>
         <VerticalStackLayout Padding="22" Spacing="14">
-            <Label Text="2P2 Node" FontSize="22" FontAttributes="Bold" TextColor="#17202A" />
-
             <Border Stroke="#D8DEE6" StrokeThickness="1" BackgroundColor="#FFFFFF" Padding="14">
                 <VerticalStackLayout Spacing="10">
-                    <Grid ColumnDefinitions="72,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="8">
+                    <Grid ColumnDefinitions="72,*,128" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
                         <Label Text="Status:" FontAttributes="Bold" />
                         <Label x:Name="NodeStatusLabel" Grid.Column="1" FontFamily="monospace" />
 
@@ -28,6 +26,11 @@
                         <Label Text="Seed URL:" Grid.Row="4" FontAttributes="Bold" />
                         <Label x:Name="SeedUrlLabel" Grid.Row="4" Grid.Column="1"
                                FontFamily="monospace" FontSize="11" LineBreakMode="TailTruncation" />
+
+                        <ImageButton x:Name="PictureIdentityButton" Grid.Row="1" Grid.RowSpan="4" Grid.Column="2"
+                                     WidthRequest="128" HeightRequest="128" Padding="0"
+                                     BackgroundColor="Transparent" Aspect="AspectFit"
+                                     Clicked="OnPictureIdentityClicked" />
                     </Grid>
 
                     <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto,Auto"

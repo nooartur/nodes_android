@@ -39,6 +39,7 @@
 
 #include "NodeController.h"
 #include "identity.h"
+#include "picture_identity.h"
 
 namespace
 {
@@ -135,6 +136,15 @@ namespace
     constexpr int IDC_MAIL_ATTACH_BROWSE = 1818;
     constexpr int IDC_FILES_BACK = 1900;
     constexpr int IDC_FILES_LIST = 1901;
+    constexpr int IDC_PICTURE_PREVIEW = 1950;
+    constexpr int IDC_SERVICE_PICTURE = 1951;
+    constexpr int IDC_PICTURE_BACK = 1952;
+    constexpr int IDC_PICTURE_RECREATE = 1953;
+    constexpr int IDC_PICTURE_SIMULATE = 1954;
+    constexpr int IDC_PICTURE_NODE_ID = 1955;
+    constexpr int IDC_PICTURE_LOG_BYTES = 1956;
+    constexpr int IDC_PICTURE_IMAGE = 1957;
+    constexpr int IDC_PICTURE_STATUS = 1958;
     constexpr int IDC_CONTACT_BASE = 1200;
     constexpr int IDC_CONTACT_LIMIT = 1520;
     constexpr int IDC_MAIL_CONTACT_BASE = 3000;
@@ -157,6 +167,13 @@ namespace
     HWND g_log = nullptr;
     HWND g_command = nullptr;
     HWND g_run_command = nullptr;
+    HWND g_picture_preview = nullptr;
+    HWND g_picture_image = nullptr;
+    HWND g_picture_node_id = nullptr;
+    HWND g_picture_log_bytes = nullptr;
+    HWND g_picture_status = nullptr;
+    HBITMAP g_picture_preview_bitmap = nullptr;
+    HBITMAP g_picture_large_bitmap = nullptr;
 
     HWND g_chat_bootstrap = nullptr;
     HWND g_chat_hard = nullptr;
@@ -206,6 +223,7 @@ namespace
     bool g_mail_visible = false;
     bool g_files_visible = false;
     bool g_programs_visible = false;
+    bool g_picture_visible = false;
     enum class ProgramExecution
     {
         None,
@@ -225,6 +243,7 @@ namespace
     std::vector<HWND> g_ble_program_controls;
     std::vector<HWND> g_lan_program_controls;
     std::vector<HWND> g_relay_program_controls;
+    std::vector<HWND> g_picture_controls;
     std::string g_mail_folder = "inbox";
     std::vector<MailListItem> g_mail_items;
     std::vector<std::filesystem::path> g_files_items;
@@ -1058,6 +1077,12 @@ namespace
         ShowWindow(hwnd, SW_HIDE);
     }
 
+    void add_picture(HWND hwnd)
+    {
+        g_picture_controls.push_back(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
+    }
+
     HBITMAP load_program_bitmap(int resource_id)
     {
         HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(resource_id), RT_RCDATA);
@@ -1098,6 +1123,67 @@ namespace
         }
         stream->Release();
         return bitmap;
+    }
+
+    HBITMAP load_scaled_png(const std::filesystem::path& path, int width, int height)
+    {
+        Gdiplus::Bitmap source(path.c_str());
+        if (source.GetLastStatus() != Gdiplus::Ok) return nullptr;
+        Gdiplus::Bitmap target(width, height, PixelFormat32bppARGB);
+        Gdiplus::Graphics graphics(&target);
+        graphics.Clear(Gdiplus::Color(255, 255, 255, 255));
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        graphics.DrawImage(&source, 0, 0, width, height);
+        HBITMAP bitmap = nullptr;
+        return target.GetHBITMAP(Gdiplus::Color(255, 255, 255, 255), &bitmap) == Gdiplus::Ok
+            ? bitmap
+            : nullptr;
+    }
+
+    void replace_static_bitmap(HWND control, HBITMAP& current, const std::filesystem::path& path, int width, int height)
+    {
+        HBITMAP next = load_scaled_png(path, width, height);
+        if (!next) return;
+        SendMessageW(control, STM_SETIMAGE, IMAGE_BITMAP, reinterpret_cast<LPARAM>(next));
+        if (current) DeleteObject(current);
+        current = next;
+    }
+
+    PictureIdentityArtifact refresh_own_picture_identity(bool force)
+    {
+        std::string node_id = read_identity_node_id();
+        if (node_id.empty()) node_id = load_or_create_identity().node_id;
+        const uint64_t bytes = picture_identity_log_bytes(node_id);
+        PictureIdentityArtifact artifact = ensure_picture_identity(node_id, bytes, false, force);
+        if (artifact.success) {
+            replace_static_bitmap(g_picture_preview, g_picture_preview_bitmap, artifact.preview_path, 96, 96);
+            if (g_picture_image) replace_static_bitmap(g_picture_image, g_picture_large_bitmap, artifact.large_path, 420, 420);
+            if (g_picture_node_id) set_text(g_picture_node_id, to_wide(node_id));
+            if (g_picture_log_bytes) set_text(g_picture_log_bytes, std::to_wstring(bytes));
+            if (g_picture_status) set_text(g_picture_status,
+                L"Own picture | " + std::to_wstring(bytes) + L" bytes | " + std::to_wstring(artifact.point_count) + L" points");
+            write_node_log("PICTURE_IDENTITY", std::string(force ? "recreate " : "load ") + node_id +
+                " bytes=" + std::to_string(bytes) + " points=" + std::to_string(artifact.point_count));
+        }
+        else if (g_picture_status) {
+            set_text(g_picture_status, to_wide(artifact.error));
+        }
+        return artifact;
+    }
+
+    void simulate_picture_identity()
+    {
+        const std::string node_id = trim(to_utf8(get_window_text(g_picture_node_id)));
+        const std::string bytes_text = trim(to_utf8(get_window_text(g_picture_log_bytes)));
+        uint64_t bytes = 0;
+        try { bytes = bytes_text.empty() ? 0 : std::stoull(bytes_text); }
+        catch (...) { set_text(g_picture_status, L"Log size must be a non-negative integer"); return; }
+        PictureIdentityArtifact artifact = ensure_picture_identity(node_id, bytes, true, true);
+        if (!artifact.success) { set_text(g_picture_status, to_wide(artifact.error)); return; }
+        replace_static_bitmap(g_picture_image, g_picture_large_bitmap, artifact.large_path, 420, 420);
+        set_text(g_picture_status,
+            L"SIMULATION | " + std::to_wstring(bytes) + L" bytes | " + std::to_wstring(artifact.point_count) + L" points");
+        write_node_log("PICTURE_IDENTITY", "simulate " + node_id + " bytes=" + std::to_string(bytes));
     }
 
     HWND create_program_icon(HWND parent, int id, int resource_id, int x, int y)
@@ -1989,6 +2075,7 @@ namespace
         g_mail_visible = false;
         g_files_visible = false;
         g_programs_visible = false;
+        g_picture_visible = false;
         g_program_execution = ProgramExecution::None;
         set_controls_visible(g_chat_controls, false);
         set_controls_visible(g_service_controls, false);
@@ -1998,6 +2085,7 @@ namespace
         set_controls_visible(g_ble_program_controls, false);
         set_controls_visible(g_lan_program_controls, false);
         set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, false);
         for (const auto& item : g_contact_buttons) {
             ShowWindow(item.hwnd, SW_HIDE);
         }
@@ -2026,6 +2114,7 @@ namespace
         g_mail_visible = false;
         g_files_visible = false;
         g_programs_visible = false;
+        g_picture_visible = false;
         g_program_execution = ProgramExecution::None;
         set_controls_visible(g_main_controls, false);
         set_controls_visible(g_service_controls, false);
@@ -2035,6 +2124,7 @@ namespace
         set_controls_visible(g_ble_program_controls, false);
         set_controls_visible(g_lan_program_controls, false);
         set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, false);
         for (const auto& item : g_mail_contact_buttons) {
             ShowWindow(item.hwnd, SW_HIDE);
         }
@@ -2056,6 +2146,7 @@ namespace
         g_mail_visible = false;
         g_files_visible = false;
         g_programs_visible = false;
+        g_picture_visible = false;
         g_program_execution = ProgramExecution::None;
         set_controls_visible(g_main_controls, false);
         set_controls_visible(g_chat_controls, false);
@@ -2065,6 +2156,7 @@ namespace
         set_controls_visible(g_ble_program_controls, false);
         set_controls_visible(g_lan_program_controls, false);
         set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, false);
         for (const auto& item : g_contact_buttons) {
             ShowWindow(item.hwnd, SW_HIDE);
         }
@@ -2080,6 +2172,30 @@ namespace
         refresh_service_status();
     }
 
+    void show_picture_view()
+    {
+        g_chat_visible = false;
+        g_service_visible = false;
+        g_mail_visible = false;
+        g_files_visible = false;
+        g_programs_visible = false;
+        g_picture_visible = true;
+        g_program_execution = ProgramExecution::None;
+        set_controls_visible(g_main_controls, false);
+        set_controls_visible(g_chat_controls, false);
+        set_controls_visible(g_service_controls, false);
+        set_controls_visible(g_mail_controls, false);
+        set_controls_visible(g_files_controls, false);
+        set_controls_visible(g_programs_controls, false);
+        set_controls_visible(g_ble_program_controls, false);
+        set_controls_visible(g_lan_program_controls, false);
+        set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, true);
+        for (const auto& item : g_contact_buttons) ShowWindow(item.hwnd, SW_HIDE);
+        for (const auto& item : g_mail_contact_buttons) ShowWindow(item.hwnd, SW_HIDE);
+        refresh_own_picture_identity(false);
+    }
+
     void show_mail_view()
     {
         g_chat_visible = false;
@@ -2087,6 +2203,7 @@ namespace
         g_mail_visible = true;
         g_files_visible = false;
         g_programs_visible = false;
+        g_picture_visible = false;
         g_program_execution = ProgramExecution::None;
         set_controls_visible(g_main_controls, false);
         set_controls_visible(g_chat_controls, false);
@@ -2096,6 +2213,7 @@ namespace
         set_controls_visible(g_ble_program_controls, false);
         set_controls_visible(g_lan_program_controls, false);
         set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, false);
         for (const auto& item : g_contact_buttons) {
             ShowWindow(item.hwnd, SW_HIDE);
         }
@@ -2121,6 +2239,7 @@ namespace
         g_mail_visible = false;
         g_files_visible = true;
         g_programs_visible = false;
+        g_picture_visible = false;
         g_program_execution = ProgramExecution::None;
         set_controls_visible(g_main_controls, false);
         set_controls_visible(g_chat_controls, false);
@@ -2130,6 +2249,7 @@ namespace
         set_controls_visible(g_ble_program_controls, false);
         set_controls_visible(g_lan_program_controls, false);
         set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, false);
         for (const auto& item : g_contact_buttons) {
             ShowWindow(item.hwnd, SW_HIDE);
         }
@@ -2153,6 +2273,7 @@ namespace
         g_mail_visible = false;
         g_files_visible = false;
         g_programs_visible = true;
+        g_picture_visible = false;
         g_program_execution = ProgramExecution::None;
         set_controls_visible(g_main_controls, false);
         set_controls_visible(g_chat_controls, false);
@@ -2162,6 +2283,7 @@ namespace
         set_controls_visible(g_ble_program_controls, false);
         set_controls_visible(g_lan_program_controls, false);
         set_controls_visible(g_relay_program_controls, false);
+        set_controls_visible(g_picture_controls, false);
         for (const auto& item : g_relay_contact_buttons) ShowWindow(item.hwnd, SW_HIDE);
         set_controls_visible(g_programs_controls, true);
     }
@@ -2552,6 +2674,21 @@ namespace
         return hwnd;
     }
 
+    HWND picture_label(HWND parent, const wchar_t* text, int x, int y, int width = 280)
+    {
+        HWND hwnd = create_label(parent, text, x, y);
+        SetWindowPos(hwnd, nullptr, x, y, width, 22, SWP_NOZORDER);
+        add_picture(hwnd);
+        return hwnd;
+    }
+
+    HWND picture_button(HWND parent, int id, const wchar_t* text, int x, int y, int width = 140, int height = 32)
+    {
+        HWND hwnd = create_button_sized(parent, id, text, x, y, width, height);
+        add_picture(hwnd);
+        return hwnd;
+    }
+
     HWND mail_label(HWND parent, const wchar_t* text, int x, int y)
     {
         HWND hwnd = create_label(parent, text, x, y);
@@ -2656,6 +2793,13 @@ namespace
         main_label(hwnd, L"Seed URL:", 20, 160);
         g_seed_url = main_button(hwnd, IDC_COPY_SEED_URL, L"-", 160, 153, 405, 32);
 
+        g_picture_preview = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BITMAP | SS_NOTIFY,
+            470, 195, 96, 96, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PICTURE_PREVIEW)),
+            GetModuleHandleW(nullptr), nullptr);
+        add_main(g_picture_preview);
+
         g_start = main_button(hwnd, IDC_START, L"Start", 20, 205);
         g_stop = main_button(hwnd, IDC_STOP, L"Stop", 150, 205);
 
@@ -2681,7 +2825,7 @@ namespace
             nullptr);
         add_main(g_command);
 
-        g_run_command = main_button(hwnd, IDC_RUN_COMMAND, L"Run", 455, 250);
+        g_run_command = main_button(hwnd, IDC_RUN_COMMAND, L"Run", 590, 250);
 
         main_label(hwnd, L"Log output:", 20, 295);
         g_log = CreateWindowExW(
@@ -2771,7 +2915,43 @@ namespace
     {
         service_button(hwnd, IDC_SERVICE_BACK, L"Back", 650, 18, 100, 30);
         service_label(hwnd, L"Service", 20, 20);
-        service_label(hwnd, L"Service tools will appear here.", 20, 58);
+        service_label(hwnd, L"Node service controls", 20, 58);
+        service_button(hwnd, IDC_SERVICE_PICTURE, L"Picture Identity", 20, 92, 220, 38);
+    }
+
+    void create_picture_controls(HWND hwnd)
+    {
+        picture_button(hwnd, IDC_PICTURE_BACK, L"Service", 650, 18, 100, 30);
+        picture_label(hwnd, L"Picture Identity", 20, 20, 350);
+        g_picture_image = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"STATIC", L"", WS_CHILD | SS_BITMAP | SS_CENTERIMAGE,
+            20, 58, 420, 420, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PICTURE_IMAGE)),
+            GetModuleHandleW(nullptr), nullptr);
+        add_picture(g_picture_image);
+        picture_label(hwnd, L"Node ID:", 460, 70, 270);
+        g_picture_node_id = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
+            460, 95, 290, 26, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PICTURE_NODE_ID)),
+            GetModuleHandleW(nullptr), nullptr);
+        add_picture(g_picture_node_id);
+        picture_label(hwnd, L"Log size in bytes:", 460, 140, 270);
+        g_picture_log_bytes = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_NUMBER,
+            460, 165, 290, 26, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PICTURE_LOG_BYTES)),
+            GetModuleHandleW(nullptr), nullptr);
+        add_picture(g_picture_log_bytes);
+        picture_button(hwnd, IDC_PICTURE_RECREATE, L"Recreate my picture", 460, 215, 290, 38);
+        picture_button(hwnd, IDC_PICTURE_SIMULATE, L"Simulate foreign picture", 460, 265, 290, 38);
+        picture_label(hwnd, L"The emulator never changes your own picture.", 460, 320, 290);
+        g_picture_status = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"STATIC", L"-", WS_CHILD | SS_LEFT,
+            460, 355, 290, 80, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PICTURE_STATUS)),
+            GetModuleHandleW(nullptr), nullptr);
+        add_picture(g_picture_status);
     }
 
     void create_program_controls(HWND hwnd)
@@ -3264,9 +3444,11 @@ namespace
         create_relay_program_controls(hwnd);
         create_mail_controls(hwnd);
         create_files_controls(hwnd);
+        create_picture_controls(hwnd);
 
         update_status();
         write_node_log("GUI_START", "nodes_gui");
+        refresh_own_picture_identity(false);
         refresh_log();
     }
 
@@ -3504,6 +3686,11 @@ namespace
                 show_service_view();
                 return 0;
 
+            case IDC_PICTURE_PREVIEW:
+            case IDC_SERVICE_PICTURE:
+                show_picture_view();
+                return 0;
+
             case IDC_CHAT:
                 show_chat_view();
                 return 0;
@@ -3518,6 +3705,18 @@ namespace
 
             case IDC_SERVICE_BACK:
                 show_main_view();
+                return 0;
+
+            case IDC_PICTURE_BACK:
+                show_service_view();
+                return 0;
+
+            case IDC_PICTURE_RECREATE:
+                refresh_own_picture_identity(true);
+                return 0;
+
+            case IDC_PICTURE_SIMULATE:
+                simulate_picture_identity();
                 return 0;
 
             case IDC_PROGRAMS_BACK:
@@ -3705,6 +3904,8 @@ namespace
                 }
                 else if (g_files_visible) {
                 }
+                else if (g_picture_visible) {
+                }
                 else {
                     refresh_log();
                 }
@@ -3753,6 +3954,10 @@ namespace
                 DeleteObject(bitmap);
             }
             g_program_bitmaps.clear();
+            if (g_picture_preview_bitmap) DeleteObject(g_picture_preview_bitmap);
+            if (g_picture_large_bitmap) DeleteObject(g_picture_large_bitmap);
+            g_picture_preview_bitmap = nullptr;
+            g_picture_large_bitmap = nullptr;
             write_node_log("GUI_EXIT", "nodes_gui");
             restore_browser_proxy_settings();
             g_controller.stopNode();

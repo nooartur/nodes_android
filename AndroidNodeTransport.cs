@@ -11,14 +11,32 @@ internal static class AndroidNodeTransport
 {
     private static readonly SemaphoreSlim StartupGate = new(1, 1);
     private static readonly ConcurrentDictionary<string, NodePacket> PendingAcks = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, PendingProbe> PendingProbes = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, long> SeenLookups = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, long> SeenInboundPackets = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, LookupReversePath> LookupReversePaths = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, LookupForwardPath> LookupForwardPaths = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, LookupResponse>> LookupResults = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, ResolveReversePath> ResolveReversePaths = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, TaskCompletionSource<ResolveResponse>> PendingResolves = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, PendingResolveRoute> PendingResolveRoutes = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, PunchReversePath> PunchReversePaths = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, AutoRelayCircuit> AutoRelayCircuits = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, string> AutoRelayByPeer = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> PendingAutoRelays = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> AutoRouteMonitors = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> AutoRouteRecoveries = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, byte> ActiveArtifactTransfers = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, byte> ActiveLanProbes = new(StringComparer.OrdinalIgnoreCase);
     private static CancellationTokenSource lifetime = new();
     private static TcpListener? listener;
     private static Task? acceptTask;
+    private static Task? refreshTask;
+    private static Task? transactionTask;
     private static int listenPort;
     private static string nodeId = string.Empty;
     private static long bootstrapModeUntil;
+    private static int refreshBootstrapCursor;
 
     public static int ListenPort => listenPort;
     public static string ActiveNodeId => nodeId;
@@ -40,7 +58,34 @@ internal static class AndroidNodeTransport
             ref bootstrapModeUntil,
             DateTimeOffset.UtcNow.AddSeconds(seconds).ToUnixTimeSeconds());
         NodeState.AppendEvent($"BOOTSTRAP enabled seconds={seconds}");
+        _ = SyncSeedDistributionRoleAsync(seconds);
         return new NodeActionResult(true, $"bootstrap enabled for {seconds} seconds");
+    }
+
+    private static async Task SyncSeedDistributionRoleAsync(int bootstrapSeconds)
+    {
+        try
+        {
+            var enabled = await SeedService.EnableHttpAsync(nodeId, listenPort, lifetime.Token);
+            if (!enabled.Success)
+            {
+                NodeState.AppendEvent("SEED_ROLE_SYNC_FAIL " + enabled.Message);
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(bootstrapSeconds + 1), lifetime.Token);
+            if (IsBootstrapMode) return;
+
+            await SeedService.StopHttpAsync(preserveEnabledSetting: false);
+            await SeedService.RegenerateAsync(lifetime.Token);
+            NodeState.AppendEvent("SEED_ROLE slave distribution=bootstrap");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            NodeState.AppendEvent($"SEED_ROLE_SYNC_FAIL {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     internal static void ObserveLanPeer(BootstrapEntry contact)
@@ -58,10 +103,11 @@ internal static class AndroidNodeTransport
     {
         try
         {
-            var result = await ProbeAsync(contact, "lan", lifetime.Token, requireDirect: true);
+            var tier = NodeState.PrepareActiveProbe(contact);
+            var result = await ProbeAsync(contact, tier, lifetime.Token, requireDirect: true);
             NodeState.AppendEvent(result.Responded
-                ? $"LAN_CONNECTED peer={contact.NodeId} {contact.Ip}:{contact.Port}"
-                : $"LAN_NO_REPLY peer={contact.NodeId} {contact.Ip}:{contact.Port}");
+                ? $"LAN_CONNECTED peer={contact.NodeId} tier={tier} {contact.Ip}:{contact.Port}"
+                : $"LAN_NO_REPLY peer={contact.NodeId} tier={tier} {contact.Ip}:{contact.Port}");
         }
         catch (OperationCanceledException) { }
         finally
@@ -85,15 +131,58 @@ internal static class AndroidNodeTransport
         }
 
         var packet = BuildPacket(targetNodeId, "DATA", "CHAT", message, 5);
-        if (!await ReplyPacketAsync(targetNodeId, packet, cancellationToken))
+        var delivered = await SubmitTransactionAsync(packet, cancellationToken);
+        if (!delivered)
+            return new NodeActionResult(true, "message queued; automatic route recovery started");
+        NodeState.AppendEvent($"SEND {packet.Id} -> {targetNodeId}");
+        NodeState.AppendEvent($"MESSAGE_SENT to {targetNodeId} {message}");
+        return new NodeActionResult(true, "message sent");
+    }
+
+    public static async Task<NodeActionResult> SendCryptoOfferAsync(
+        string targetNodeId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!LocalCredentialService.IsUnlocked)
+            return new NodeActionResult(false, "node is locked");
+        targetNodeId = targetNodeId.Trim();
+        var payload = NodeCryptoState.BuildOfferPayload(targetNodeId);
+        if (targetNodeId.Length != 32 || !targetNodeId.All(Uri.IsHexDigit) || payload.Length == 0)
+        {
+            return new NodeActionResult(false, "crypto offer is not ready");
+        }
+
+        var packet = BuildPacket(targetNodeId, "CONTROL", "CRYPTO_OFFER", payload, 2);
+        if (!await ReplyPacketAsync(targetNodeId, packet, cancellationToken, forceWeak: true))
         {
             return new NodeActionResult(false, "no runtime route to node");
         }
 
-        PendingAcks[packet.Id] = packet;
-        NodeState.AppendEvent($"SEND {packet.Id} -> {targetNodeId}");
-        NodeState.AppendEvent($"MESSAGE_SENT to {targetNodeId} {message}");
-        return new NodeActionResult(true, "message sent");
+        NodeState.AppendEvent($"CRYPTO_OFFER_TX peer={targetNodeId}");
+        return new NodeActionResult(true, "crypto offer sent");
+    }
+
+    public static async Task<NodeActionResult> SendCryptoBlockAsync(
+        string targetNodeId,
+        ulong blockSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        if (!LocalCredentialService.IsUnlocked)
+            return new NodeActionResult(false, "node is locked");
+        targetNodeId = targetNodeId.Trim();
+        if (targetNodeId.Length != 32 || !targetNodeId.All(Uri.IsHexDigit) || blockSeconds == 0)
+        {
+            return new NodeActionResult(false, "node_id and blocking_time are required");
+        }
+
+        var packet = BuildPacket(targetNodeId, "CONTROL", "CRYPTO_BLOCK", $"seconds:{blockSeconds}\n", 2);
+        if (!await ReplyPacketAsync(targetNodeId, packet, cancellationToken, forceWeak: true))
+        {
+            return new NodeActionResult(false, "no runtime route to node");
+        }
+
+        NodeState.AppendEvent($"CRYPTO_BLOCK_TX peer={targetNodeId} seconds={blockSeconds}");
+        return new NodeActionResult(true, "crypto block request sent");
     }
 
     public static async Task<NodeActionResult> SendMailAsync(
@@ -141,6 +230,25 @@ internal static class AndroidNodeTransport
         return started;
     }
 
+    private static async Task<int> RetryAllMailReceiptsAsync(CancellationToken cancellationToken = default)
+    {
+        var started = 0;
+        foreach (var item in MailStore.List("receipts"))
+        {
+            if (MailStore.Read("receipts", item.Id) is not MailReceipt receipt ||
+                string.IsNullOrWhiteSpace(receipt.To))
+            {
+                continue;
+            }
+
+            var packet = BuildPacket(receipt.To, "MAIL", "MAIL_RECEIPT", MailStore.Serialize(receipt), 5);
+            if (!await SubmitTransactionAsync(packet, cancellationToken)) continue;
+            started++;
+        }
+
+        return started;
+    }
+
     internal static async Task<NodeActionResult> SendRelayControlAsync(
         string targetNodeId,
         string type,
@@ -153,11 +261,9 @@ internal static class AndroidNodeTransport
         packet.ReplyTo = relayId;
         packet.Reason = reason;
         packet.HopCount = 0;
-        if (!await ReplyPacketAsync(targetNodeId, packet, cancellationToken))
-            return new NodeActionResult(false, "no runtime route to relay peer");
-        PendingAcks[packet.Id] = packet;
+        var delivered = await SubmitTransactionAsync(packet, cancellationToken);
         NodeState.AppendEvent($"RELAY_{type} to={targetNodeId} relay_id={relayId}");
-        return new NodeActionResult(true, type.ToLowerInvariant());
+        return new NodeActionResult(true, delivered ? type.ToLowerInvariant() : type.ToLowerInvariant() + " queued");
     }
 
     internal static async Task<NodeActionResult> EnsureDirectRouteAsync(
@@ -272,13 +378,11 @@ internal static class AndroidNodeTransport
         mail.LastAttempt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         await MailStore.UpdateOutboxAsync(mail, cancellationToken);
         var packet = BuildPacket(mail.To, "MAIL", "MAIL_SEND", MailStore.Serialize(mail), mail.Ttl);
-        if (!await ReplyPacketAsync(mail.To, packet, cancellationToken))
+        if (!await SubmitTransactionAsync(packet, cancellationToken))
         {
             NodeState.AppendEvent($"MAIL_QUEUED {mail.Id} -> {mail.To}");
-            return new NodeActionResult(false, "mail queued: no runtime route");
+            return new NodeActionResult(true, "mail queued; automatic route recovery started");
         }
-
-        PendingAcks[packet.Id] = packet;
         NodeState.AppendEvent($"MAIL_TX mail_id={mail.Id} packet_id={packet.Id} to={mail.To} attempts={mail.Attempts}");
         return new NodeActionResult(true, "mail sent; waiting for receipt");
     }
@@ -293,38 +397,327 @@ internal static class AndroidNodeTransport
         {
             await EnsureNodeStartedAsync(cancellationToken);
 
+            var rules = NetworkRules.Load();
             var bootstraps = NodeState.LoadBootstraps();
             NodeState.AppendEvent($"BOOTSTRAP_START count={bootstraps.Count}");
             var bootstrapResults = await ProbeAllAsync(bootstraps, "bootstrap", cancellationToken);
             var bootstrapReplies = bootstrapResults.Count(result => result.Responded);
 
-            if (bootstrapReplies == 0 && bootstraps.Count > 0)
-            {
-                NodeState.AppendEvent("BOOTSTRAP_RETRY waiting_for_network");
-                await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
-                bootstrapResults = await ProbeAllAsync(bootstraps, "bootstrap-retry", cancellationToken);
-                bootstrapReplies = bootstrapResults.Count(result => result.Responded);
-            }
-
-            if (bootstrapReplies > 0)
-            {
-                NodeState.AppendEvent($"BOOTSTRAP_DONE replied={bootstrapReplies} total={bootstraps.Count}");
-                return new NodeActionResult(true, $"online via bootstrap {bootstrapReplies}/{bootstraps.Count}");
-            }
-
             var peers = NodeState.LoadPeers();
-            NodeState.AppendEvent($"BOOTSTRAP_FALLBACK peers={peers.Count}");
+            NodeState.AppendEvent($"BOOTSTRAP_PEERS peers={peers.Count}");
             var peerResults = await ProbeAllAsync(peers, "peer", cancellationToken);
             var peerReplies = peerResults.Count(result => result.Responded);
-            NodeState.AppendEvent($"PEER_FALLBACK_DONE replied={peerReplies} total={peers.Count}");
+            var soft = NodeState.LoadOldestSoftPeers((int)Math.Min(int.MaxValue, rules.SoftProbeLimit));
+            NodeState.AppendEvent($"BOOTSTRAP_SOFT peers={soft.Count}");
+            var softResults = await ProbeAllAsync(soft, "soft", cancellationToken);
+            var softReplies = softResults.Count(result => result.Responded);
+            NodeState.AppendEvent($"BOOTSTRAP_DONE bootstrap={bootstrapReplies}/{bootstraps.Count} peer={peerReplies}/{peers.Count} soft={softReplies}/{soft.Count}");
 
-            return peerReplies > 0
-                ? new NodeActionResult(true, $"online via peers {peerReplies}/{peers.Count}")
-                : new NodeActionResult(false, "no bootstrap or peer replied");
+            var totalReplies = bootstrapReplies + peerReplies + softReplies;
+            return totalReplies > 0
+                ? new NodeActionResult(true, $"network checks replied {totalReplies}")
+                : new NodeActionResult(false, "no bootstrap, peer or soft peer replied");
         }
         finally
         {
             StartupGate.Release();
+        }
+    }
+
+    public static async Task<NodeActionResult> StartLookupAsync(
+        string targetNodeId,
+        string purpose = "mail",
+        CancellationToken cancellationToken = default)
+    {
+        targetNodeId = targetNodeId.Trim().ToLowerInvariant();
+        purpose = purpose.Trim().ToLowerInvariant();
+        if (targetNodeId.Length != 32 || !targetNodeId.All(Uri.IsHexDigit))
+            return new NodeActionResult(false, "invalid target node_id");
+        if (purpose.Length == 0 || purpose.Length > 64)
+            return new NodeActionResult(false, "invalid lookup purpose");
+        await EnsureNodeStartedAsync(cancellationToken);
+
+        CleanupLookupState();
+        var rules = NetworkRules.Load();
+        var queryId = GenerateMessageId();
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var request = new LookupRequest(queryId, nodeId, targetNodeId, purpose, 0,
+            (int)rules.LookupForwardLimit, now);
+        SeenLookups[queryId] = now;
+        var results = LookupResults.GetOrAdd(queryId,
+            _ => new ConcurrentDictionary<string, LookupResponse>(StringComparer.OrdinalIgnoreCase));
+
+        foreach (var response in BuildLocalLookupResponses(request))
+            if (response.Found)
+            {
+                var localResponse = response with { ReceivedViaNodeId = nodeId };
+                results[localResponse.ResultKey] = localResponse;
+                NodeState.AppendEvent($"LOOKUP_RESULT query={localResponse.QueryId} target={localResponse.TargetNodeId} observer={localResponse.ObserverNodeId} received_via={localResponse.ReceivedViaNodeId} endpoint={localResponse.Ip}:{localResponse.Port} live={(localResponse.Live ? 1 : 0)} last_seen={localResponse.LastSeen} source={localResponse.Source}");
+            }
+
+        var bootstraps = NodeState.LoadBootstraps()
+            .Where(item => !item.NodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+            .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var sent = 0;
+        foreach (var contact in bootstraps)
+            if (await SendLookupRequestToContactAsync(contact, request, cancellationToken)) sent++;
+
+        NodeState.AppendEvent($"LOOKUP_START query={queryId} target={targetNodeId} purpose={purpose} sent={sent} limit={request.ForwardLimit}");
+        var waitSeconds = Math.Clamp(rules.ProbeTimeoutSeconds + rules.LookupForwardLimit * 2, 2, 30);
+        await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellationToken);
+        var found = results.Values.Where(item => item.Found)
+            .OrderByDescending(item => item.Live)
+            .ThenByDescending(item => item.LastSeen)
+            .ToList();
+        NodeState.AppendEvent($"LOOKUP_DONE query={queryId} target={targetNodeId} results={found.Count}");
+        return new NodeActionResult(sent > 0 || found.Count > 0,
+            $"lookup {targetNodeId}: {found.Count} candidate(s), requested {sent} bootstrap(s)");
+    }
+
+    public static async Task<NodeActionResult> StartResolveAsync(
+        string targetNodeId,
+        CancellationToken cancellationToken = default)
+    {
+        targetNodeId = targetNodeId.Trim().ToLowerInvariant();
+        if (targetNodeId.Length != 32 || !targetNodeId.All(Uri.IsHexDigit))
+            return new NodeActionResult(false, "invalid target node_id");
+        await EnsureNodeStartedAsync(cancellationToken);
+        CleanupLookupState();
+
+        if (AndroidRouteManager.Find(targetNodeId) is { IsConnected: true } direct &&
+            direct.IsDirectPeer(targetNodeId))
+        {
+            NodeState.AppendEvent($"RESOLVE_DONE target={targetNodeId} level=runtime next_hop={targetNodeId}");
+            if (NetworkRules.Load().ForceRelay)
+                _ = OpenAutoRelayAsync(targetNodeId, lifetime.Token);
+            return new NodeActionResult(true, $"resolved direct runtime route to {targetNodeId}");
+        }
+
+        var latest = SeenLookups.OrderByDescending(item => item.Value)
+            .Select(item => new { item.Key, Results = LookupResults.TryGetValue(item.Key, out var value) ? value : null })
+            .FirstOrDefault(item => item.Results is not null && item.Results.Values.Any(result =>
+                result.Found && result.TargetNodeId.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase)));
+        if (latest?.Results is null)
+            return new NodeActionResult(false, $"no fresh lookup for {targetNodeId}; run lookup first");
+
+        var all = latest.Results.Values.Where(item => item.Found &&
+            item.TargetNodeId.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase)).ToList();
+        var knownNextHops = NodeState.LoadBootstraps().Concat(NodeState.LoadPeers())
+            .GroupBy(item => item.NodeId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+        var usable = all.Where(item => item.Source is "runtime" or "bootstrap" or "peer")
+            .Where(item => item.ReceivedViaNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase) ||
+                           AndroidRouteManager.Find(item.ReceivedViaNodeId) is { IsConnected: true } ||
+                           knownNextHops.ContainsKey(item.ReceivedViaNodeId))
+            .OrderBy(item => item.Live ? 1 : item.Source == "bootstrap" ? 2 : 3)
+            .ThenByDescending(item => item.LastSeen)
+            .ToList();
+
+        if (usable.Count == 0)
+        {
+            var soft = all.Where(item => item.Source == "soft")
+                .OrderByDescending(item => item.LastSeen).FirstOrDefault();
+            if (soft is null) return new NodeActionResult(false, $"lookup has no usable route to {targetNodeId}");
+            var check = await ProbeAsync(new BootstrapEntry(targetNodeId, soft.Ip, soft.Port), "soft", cancellationToken, requireDirect: true);
+            NodeState.AppendEvent($"RESOLVE_SOFT_CHECK target={targetNodeId} endpoint={soft.Ip}:{soft.Port} replied={(check.Responded ? 1 : 0)}");
+            return new NodeActionResult(false, check.Responded
+                ? "soft candidate verified; repeat lookup and resolve"
+                : "soft candidate did not answer; repeat lookup later");
+        }
+
+        var selected = usable[0];
+        if (selected.ReceivedViaNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var targetSession = await GetOrConnectSessionAsync(
+                    new BootstrapEntry(targetNodeId, selected.Ip, selected.Port), cancellationToken, requireDirect: true);
+                AndroidRouteManager.Bind(targetNodeId, targetSession);
+                NodeState.AppendEvent($"RESOLVE_DONE target={targetNodeId} level={ResolveLevel(selected)} next_hop={targetNodeId} observer={selected.ObserverNodeId}");
+                if (NetworkRules.Load().ForceRelay)
+                    _ = OpenAutoRelayAsync(targetNodeId, lifetime.Token);
+                return new NodeActionResult(true, $"resolved {targetNodeId} directly via {selected.Source}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                NodeState.AppendEvent($"RESOLVE_FAIL target={targetNodeId} direct_connect={ex.GetType().Name}");
+                return new NodeActionResult(false, "selected local endpoint is not reachable");
+            }
+        }
+
+        var via = AndroidRouteManager.Find(selected.ReceivedViaNodeId);
+        if (via is null || !via.IsConnected)
+        {
+            if (!knownNextHops.TryGetValue(selected.ReceivedViaNodeId, out var viaContact))
+                return new NodeActionResult(false, "selected next hop is no longer known");
+            try { via = await GetOrConnectSessionAsync(viaContact, cancellationToken, requireDirect: true); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                NodeState.AppendEvent($"RESOLVE_FAIL target={targetNodeId} next_hop={selected.ReceivedViaNodeId} {ex.GetType().Name}");
+                return new NodeActionResult(false, "selected next hop is unreachable");
+            }
+        }
+        var resolveId = GenerateMessageId();
+        var request = new ResolveRequest(resolveId, selected.QueryId, nodeId, targetNodeId,
+            selected.ObserverNodeId, selected.Ip, selected.Port, selected.Source,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var completion = new TaskCompletionSource<ResolveResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        PendingResolves[resolveId] = completion;
+        PendingResolveRoutes[resolveId] = new PendingResolveRoute(
+            targetNodeId, selected.ReceivedViaNodeId, DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds());
+        try
+        {
+            await via.SendAsync(BuildPacket(selected.ReceivedViaNodeId, "ROUTING", "RESOLVE_REQUEST", request.Serialize(), 2),
+                cancellationToken, forceWeak: true);
+            NodeState.AppendEvent($"RESOLVE_START id={resolveId} query={selected.QueryId} target={targetNodeId} level={ResolveLevel(selected)} next_hop={selected.ReceivedViaNodeId} observer={selected.ObserverNodeId}");
+            var response = await completion.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            if (response.Success) _ = StartPunchAsync(targetNodeId, lifetime.Token);
+            return new NodeActionResult(response.Success,
+                response.Success ? $"resolved {targetNodeId} via {selected.ReceivedViaNodeId}" : $"resolve failed: {response.Reason}");
+        }
+        catch (TimeoutException)
+        {
+            return new NodeActionResult(false, "resolve confirmation timed out");
+        }
+        finally
+        {
+            PendingResolves.TryRemove(resolveId, out _);
+            PendingResolveRoutes.TryRemove(resolveId, out _);
+        }
+    }
+
+    private static string ResolveLevel(LookupResponse response) =>
+        response.Live ? "live-via" : response.Source == "bootstrap" ? "bootstrap" : "peer";
+
+    public static async Task<NodeActionResult> StartPunchAsync(
+        string targetNodeId, CancellationToken cancellationToken = default)
+    {
+        targetNodeId = targetNodeId.Trim().ToLowerInvariant();
+        if (targetNodeId.Length != 32 || !targetNodeId.All(Uri.IsHexDigit))
+            return new NodeActionResult(false, "invalid target node_id");
+        await EnsureNodeStartedAsync(cancellationToken);
+        if (NetworkRules.Load().ForceRelay)
+            return await OpenAutoRelayAsync(targetNodeId, cancellationToken);
+        if (PunchTransport.HasDirectRoute(targetNodeId))
+            return new NodeActionResult(true, $"UDP direct route to {targetNodeId} is already active");
+        var route = AndroidRouteManager.Find(targetNodeId);
+        if (route is null || !route.IsConnected)
+            return new NodeActionResult(false, "resolve route is required before punch");
+        if (route.IsDirectPeer(targetNodeId))
+            return new NodeActionResult(true, "target already has a direct TCP route");
+        var representativeId = route.DirectPeerNodeId;
+        var representative = route.DirectContact ?? route.KnownContact;
+        if (representativeId is null || representative is null)
+            return new NodeActionResult(false, "resolved next hop has no UDP endpoint");
+        var observed = await PunchTransport.DiscoverAsync(representative, cancellationToken);
+        if (observed is null) return await OpenAutoRelayAsync(targetNodeId, cancellationToken);
+        var request = new PunchRequest(GenerateMessageId(), nodeId, targetNodeId,
+            observed.Ip, observed.Port, observed.Ticket, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        await route.SendAsync(BuildPacket(targetNodeId, "ROUTING", "PUNCH_REQUEST", request.Serialize(), 2),
+            cancellationToken, forceWeak: true);
+        NodeState.AppendEvent($"PUNCH_REQUEST id={request.PunchId} target={targetNodeId} via={representativeId} observed={observed.Ip}:{observed.Port}");
+        _ = MonitorPunchFallbackAsync(targetNodeId);
+        return new NodeActionResult(true, $"UDP punch started: {request.PunchId}");
+    }
+
+    private static async Task MonitorPunchFallbackAsync(string targetNodeId)
+    {
+        if (!AutoRouteMonitors.TryAdd(targetNodeId, 0)) return;
+        try
+        {
+            var seconds = (int)NetworkRules.Load().PunchAttemptSeconds;
+            await Task.Delay(TimeSpan.FromSeconds(seconds + 1), lifetime.Token);
+            if (!PunchTransport.HasDirectRoute(targetNodeId))
+            {
+                var result = await OpenAutoRelayAsync(targetNodeId, lifetime.Token);
+                NodeState.AppendEvent($"PUNCH_FALLBACK_RELAY target={targetNodeId} success={(result.Success ? 1 : 0)} {result.Message}");
+                if (result.Success) await FlushQueuedDeliveryAsync(targetNodeId);
+            }
+            else await FlushQueuedDeliveryAsync(targetNodeId);
+        }
+        catch (OperationCanceledException) { }
+        finally { AutoRouteMonitors.TryRemove(targetNodeId, out _); }
+    }
+
+    private static async Task<bool> SubmitTransactionAsync(
+        NodePacket packet, CancellationToken cancellationToken, bool forceWeak = false)
+    {
+        PersistentTransactionQueue.Enqueue(packet, forceWeak);
+        PendingAcks[packet.Id] = packet;
+        var delivered = await ReplyPacketAsync(packet.To, packet, cancellationToken, forceWeak);
+        PersistentTransactionQueue.MarkAttempt(packet.Id);
+        if (!delivered)
+        {
+            NodeState.AppendEvent($"AUTO_ROUTE_QUEUE id={packet.Id} target={packet.To}");
+            _ = RecoverAutomaticRouteAsync(packet.To);
+        }
+        return delivered;
+    }
+
+    private static async Task RecoverAutomaticRouteAsync(string targetNodeId)
+    {
+        if (!AutoRouteRecoveries.TryAdd(targetNodeId, 0)) return;
+        try
+        {
+            if (AndroidRouteManager.Find(targetNodeId) is not { IsConnected: true })
+            {
+                var lookup = await StartLookupAsync(targetNodeId, "automatic-delivery", lifetime.Token);
+                if (!lookup.Success) return;
+                var resolve = await StartResolveAsync(targetNodeId, lifetime.Token);
+                if (!resolve.Success) return;
+            }
+            else
+            {
+                await StartPunchAsync(targetNodeId, lifetime.Token);
+            }
+
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(
+                NetworkRules.Load().PunchAttemptSeconds + 15);
+            while (DateTimeOffset.UtcNow < deadline && !lifetime.IsCancellationRequested)
+            {
+                if (PunchTransport.HasDirectRoute(targetNodeId) ||
+                    AutoRelayByPeer.TryGetValue(targetNodeId, out var id) &&
+                    AutoRelayCircuits.TryGetValue(id, out var circuit) && circuit.Active ||
+                    AndroidRouteManager.Find(targetNodeId) is { IsConnected: true } direct && direct.IsDirectPeer(targetNodeId) &&
+                    !PunchTransport.ForceRelay)
+                {
+                    await FlushQueuedDeliveryAsync(targetNodeId);
+                    return;
+                }
+                await Task.Delay(500, lifetime.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally { AutoRouteRecoveries.TryRemove(targetNodeId, out _); }
+    }
+
+    private static async Task FlushQueuedDeliveryAsync(string targetNodeId)
+    {
+        foreach (var queued in PersistentTransactionQueue.LoadTarget(targetNodeId))
+        {
+            var item = queued.Packet;
+            if (!await ReplyPacketAsync(targetNodeId, item, lifetime.Token, queued.ForceWeak)) continue;
+            PendingAcks[item.Id] = item;
+            PersistentTransactionQueue.MarkAttempt(item.Id);
+            NodeState.AppendEvent($"AUTO_ROUTE_FLUSH id={item.Id} target={targetNodeId}");
+        }
+    }
+
+    private static async Task TransactionLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            foreach (var queued in PersistentTransactionQueue.LoadDue(
+                         DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            {
+                var packet = queued.Packet;
+                PendingAcks[packet.Id] = packet;
+                var delivered = await ReplyPacketAsync(packet.To, packet, cancellationToken, queued.ForceWeak);
+                PersistentTransactionQueue.MarkAttempt(packet.Id);
+                if (!delivered) _ = RecoverAutomaticRouteAsync(packet.To);
+            }
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
         }
     }
 
@@ -359,17 +752,51 @@ internal static class AndroidNodeTransport
             listener = null;
             LanDiscoveryService.Stop();
             lifetime.Cancel();
+            await PunchTransport.StopAsync();
             AndroidRouteManager.Reset();
             PendingAcks.Clear();
+            foreach (var pending in PendingProbes.Values) pending.Completion.TrySetCanceled();
+            PendingProbes.Clear();
             ActiveArtifactTransfers.Clear();
             ActiveLanProbes.Clear();
+            SeenLookups.Clear();
+            LookupReversePaths.Clear();
+            LookupForwardPaths.Clear();
+            LookupResults.Clear();
+            ResolveReversePaths.Clear();
+            foreach (var pending in PendingResolves.Values) pending.TrySetCanceled();
+            PendingResolves.Clear();
+            PendingResolveRoutes.Clear();
+            PunchReversePaths.Clear();
+            AutoRelayCircuits.Clear();
+            AutoRelayByPeer.Clear();
+            foreach (var pending in PendingAutoRelays.Values) pending.TrySetCanceled();
+            PendingAutoRelays.Clear();
+            AutoRouteMonitors.Clear();
+            AutoRouteRecoveries.Clear();
             nodeId = string.Empty;
             listenPort = 0;
             var stoppingAcceptTask = acceptTask;
             acceptTask = null;
+            var stoppingRefreshTask = refreshTask;
+            refreshTask = null;
+            var stoppingTransactionTask = transactionTask;
+            transactionTask = null;
             if (stoppingAcceptTask is not null)
             {
                 try { await stoppingAcceptTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken); }
+                catch (OperationCanceledException) { }
+                catch (TimeoutException) { }
+            }
+            if (stoppingRefreshTask is not null)
+            {
+                try { await stoppingRefreshTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken); }
+                catch (OperationCanceledException) { }
+                catch (TimeoutException) { }
+            }
+            if (stoppingTransactionTask is not null)
+            {
+                try { await stoppingTransactionTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken); }
                 catch (OperationCanceledException) { }
                 catch (TimeoutException) { }
             }
@@ -398,6 +825,8 @@ internal static class AndroidNodeTransport
         }
 
         StartListener();
+        if (listenPort > 0)
+            PunchTransport.Start(nodeId, listenPort, OnPunchPacketAsync, lifetime.Token);
         LanDiscoveryService.Start(nodeId, listenPort);
         var seedResult = await SeedService.InitializeAsync(nodeId, listenPort, cancellationToken);
         if (!seedResult.Success)
@@ -406,6 +835,9 @@ internal static class AndroidNodeTransport
         }
 
         NodeState.AppendEvent($"TRANSPORT_STARTED port={listenPort} role=slave");
+        refreshBootstrapCursor = 0;
+        refreshTask = Task.Run(() => RefreshLoopAsync(lifetime.Token), CancellationToken.None);
+        transactionTask = Task.Run(() => TransactionLoopAsync(lifetime.Token), CancellationToken.None);
     }
 
     private static void StartListener()
@@ -473,9 +905,107 @@ internal static class AndroidNodeTransport
 
         var distinct = contacts
             .Where(contact => contact.NodeId != nodeId)
-            .DistinctBy(contact => contact.NodeId, StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase)
             .ToList();
         return await Task.WhenAll(distinct.Select(contact => ProbeAsync(contact, source, cancellationToken)));
+    }
+
+    private static async Task RefreshLoopAsync(CancellationToken cancellationToken)
+    {
+        var nextBootstrap = DateTimeOffset.UtcNow;
+        var nextPeers = DateTimeOffset.UtcNow.AddSeconds(30);
+        var nextSoft = DateTimeOffset.UtcNow.AddMinutes(1);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (IsBootstrapMode)
+                {
+                    var nowDisabled = DateTimeOffset.UtcNow;
+                    nextBootstrap = nowDisabled.Add(Jitter(TimeSpan.FromSeconds(10)));
+                    nextPeers = nowDisabled.Add(Jitter(TimeSpan.FromMinutes(5)));
+                    nextSoft = nowDisabled.Add(Jitter(TimeSpan.FromMinutes(30)));
+                    await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+                    continue;
+                }
+
+                var now = DateTimeOffset.UtcNow;
+                if (now >= nextBootstrap)
+                {
+                    await RefreshBootstrapPresenceAsync(cancellationToken);
+                    nextBootstrap = DateTimeOffset.UtcNow.Add(Jitter(TimeSpan.FromSeconds(10)));
+                }
+                if (!IsBootstrapMode && now >= nextPeers)
+                {
+                    var peers = NodeState.LoadRefreshPeers(10);
+                    var results = await ProbeRefreshBatchAsync(peers, "peer", cancellationToken);
+                    NodeState.AppendEvent($"REFRESH_PEERS replied={results.Count(item => item.Responded)}/{peers.Count}");
+                    nextPeers = DateTimeOffset.UtcNow.Add(Jitter(TimeSpan.FromMinutes(5)));
+                }
+                if (!IsBootstrapMode && now >= nextSoft)
+                {
+                    var soft = NodeState.LoadRefreshSoftPeers(10);
+                    var results = await ProbeRefreshBatchAsync(soft, "soft", cancellationToken);
+                    NodeState.AppendEvent($"REFRESH_SOFT replied={results.Count(item => item.Responded)}/{soft.Count}");
+                    nextSoft = DateTimeOffset.UtcNow.Add(Jitter(TimeSpan.FromMinutes(30)));
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                NodeState.AppendEvent($"REFRESH_FAIL {ex.GetType().Name}: {ex.Message}");
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            }
+        }
+    }
+
+    private static async Task RefreshBootstrapPresenceAsync(CancellationToken cancellationToken)
+    {
+        var bootstraps = NodeState.LoadBootstraps()
+            .Where(item => !item.NodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+            .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase).ToList();
+        if (bootstraps.Count == 0) return;
+        var selected = new List<BootstrapEntry>();
+        for (var i = 0; i < Math.Min(3, bootstraps.Count); i++)
+            selected.Add(bootstraps[(refreshBootstrapCursor + i) % bootstraps.Count]);
+        refreshBootstrapCursor = (refreshBootstrapCursor + selected.Count) % bootstraps.Count;
+        var sent = 0;
+        foreach (var contact in selected)
+        {
+            if (IsBootstrapMode) break;
+            try
+            {
+                var session = await GetOrConnectSessionAsync(contact, cancellationToken, requireDirect: true);
+                var packet = BuildPacket(contact.NodeId, "CONTROL", "REFRESH_REQUEST",
+                    $"sent_at={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}", 1);
+                await SendInitialPacketAsync(session, packet, cancellationToken, forceWeak: true);
+                sent++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                NodeState.AppendEvent($"REFRESH_BOOTSTRAP_FAIL peer={contact.NodeId} {ex.GetType().Name}");
+            }
+        }
+        NodeState.AppendEvent($"REFRESH_BOOTSTRAP sent={sent}/{selected.Count}");
+    }
+
+    private static async Task<IReadOnlyList<ProbeResult>> ProbeRefreshBatchAsync(
+        IReadOnlyList<BootstrapEntry> contacts, string source, CancellationToken cancellationToken)
+    {
+        var results = new List<ProbeResult>();
+        foreach (var contact in contacts.DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase))
+        {
+            if (IsBootstrapMode || cancellationToken.IsCancellationRequested) break;
+            results.Add(await ProbeAsync(contact, source, cancellationToken));
+        }
+        return results;
+    }
+
+    private static TimeSpan Jitter(TimeSpan interval)
+    {
+        var factor = 0.8 + Random.Shared.NextDouble() * 0.4;
+        return TimeSpan.FromMilliseconds(Math.Max(1000, interval.TotalMilliseconds * factor));
     }
 
     private static async Task<ProbeResult> ProbeAsync(
@@ -485,30 +1015,46 @@ internal static class AndroidNodeTransport
         bool requireDirect = false)
     {
         NodeSession? session = null;
+        string? requestId = null;
         try
         {
             session = await GetOrConnectSessionAsync(contact, cancellationToken, requireDirect);
-            var response = session.WaitForNextPacket();
-
             var request = BuildBootstrapRequest(contact.NodeId);
-            await SendInitialPacketAsync(session, request, cancellationToken);
-            PendingAcks[request.Id] = request;
+            requestId = request.Id;
+            var completion = new TaskCompletionSource<ProbeResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+            PendingProbes[request.Id] = new PendingProbe(contact, source, completion);
+            await SendInitialPacketAsync(session, request, cancellationToken, forceWeak: true);
             NodeState.AppendEvent($"BOOTSTRAP_REQUEST_SENT source={source} peer={contact.NodeId}");
 
-            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
             var hello = BuildHello(contact.NodeId);
-            if (!await ReplyPacketAsync(contact.NodeId, hello, cancellationToken))
+            if (!await ReplyPacketAsync(contact.NodeId, hello, cancellationToken, forceWeak: true))
             {
-                await SendInitialPacketAsync(session, hello, cancellationToken);
+                await SendInitialPacketAsync(session, hello, cancellationToken, forceWeak: true);
             }
 
             PendingAcks[hello.Id] = hello;
             NodeState.AppendEvent($"HELLO_SENT peer={contact.NodeId}");
 
-            var responded = await WaitForResponseAsync(response, cancellationToken);
-            if (!responded)
+            ProbeResponse? probeResponse = null;
+            try
+            {
+                probeResponse = await completion.Task.WaitAsync(
+                    TimeSpan.FromSeconds(NetworkRules.Load().ProbeTimeoutSeconds), cancellationToken);
+            }
+            catch (TimeoutException) { }
+            finally
+            {
+                PendingProbes.TryRemove(request.Id, out _);
+            }
+            var responded = probeResponse is not null;
+            if (responded)
+            {
+                NodeState.RecordBootstrapProbeSuccess(contact, source, probeResponse!.AdvertisesBootstrap);
+            }
+            else
             {
                 NodeState.AppendEvent($"CONTACT_NO_REPLY source={source} peer={contact.NodeId}");
+                NodeState.RecordBootstrapProbeFailure(contact, source);
             }
 
             return new ProbeResult(contact, true, responded);
@@ -516,12 +1062,22 @@ internal static class AndroidNodeTransport
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             NodeState.AppendEvent($"CONTACT_TIMEOUT source={source} {contact.Ip}:{contact.Port}");
+            NodeState.RecordBootstrapProbeFailure(contact, source);
             return new ProbeResult(contact, session is not null, false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             NodeState.AppendEvent($"CONTACT_FAIL source={source} {contact.Ip}:{contact.Port} {ex.GetType().Name}: {ex.Message}");
+            NodeState.RecordBootstrapProbeFailure(contact, source);
             return new ProbeResult(contact, false, false);
+        }
+        finally
+        {
+            if (requestId is not null) PendingProbes.TryRemove(requestId, out _);
         }
     }
 
@@ -531,7 +1087,7 @@ internal static class AndroidNodeTransport
         bool requireDirect = false)
     {
         if (AndroidRouteManager.Find(contact.NodeId) is { IsConnected: true } known &&
-            (!requireDirect || known.IsDirectPeer(contact.NodeId)))
+            known.IsDirectPeer(contact.NodeId) && known.MatchesKnownEndpoint(contact))
         {
             return known;
         }
@@ -559,7 +1115,16 @@ internal static class AndroidNodeTransport
         }
     }
 
-    private static async Task OnPacketAsync(NodeSession session, NodePacket packet, CancellationToken cancellationToken)
+    private static Task OnPacketAsync(NodeSession session, NodePacket packet, CancellationToken cancellationToken) =>
+        OnPacketCoreAsync(session, packet, null, cancellationToken);
+
+    private static Task OnPunchPacketAsync(
+        NodePacket packet, BootstrapEntry sender, CancellationToken cancellationToken) =>
+        OnPacketCoreAsync(null, packet, sender, cancellationToken);
+
+    private static async Task OnPacketCoreAsync(
+        NodeSession? session, NodePacket packet, BootstrapEntry? punchSender,
+        CancellationToken cancellationToken, bool relayed = false)
     {
         if (string.IsNullOrWhiteSpace(packet.From) || string.IsNullOrWhiteSpace(packet.Id))
         {
@@ -567,17 +1132,24 @@ internal static class AndroidNodeTransport
             return;
         }
 
-        var direct = packet.Hops == 0 && session.TryClaimDirectPeer(packet.From);
-        if (direct) AndroidRouteManager.Bind(packet.From, session);
-        var sender = BuildSender(session, packet);
-        if (direct) NodeState.ObserveDirectPeer(sender);
+        var sender = relayed
+            ? new BootstrapEntry(packet.From, "0.0.0.0", 1)
+            : punchSender ?? BuildSender(session!, packet);
+        var direct = !relayed && (punchSender is not null || packet.Hops == 0 && session!.TryClaimDirectPeer(packet.From));
+        if (direct)
+        {
+            session?.RememberDirectContact(sender);
+            if (session is not null) AndroidRouteManager.Bind(packet.From, session);
+            NodeState.ObserveDirectPeer(sender);
+        }
         NodeState.AppendEvent(
-            $"RECV {packet.Category}/{packet.Type} from={packet.From} route={session.RemoteIp}:{session.RemotePort} payload={PreviewPayload(packet.Payload)}");
+            $"RECV {packet.Category}/{packet.Type} from={packet.From} route={(relayed ? "auto-relay" : session is null ? "udp:" + sender.Ip + ":" + sender.Port : session.RemoteIp + ":" + session.RemotePort)} payload={PreviewPayload(packet.Payload)}");
 
         if (packet.Category == "CONTROL" && packet.Type == "ACK")
         {
             var matched = PendingAcks.TryRemove(packet.Payload, out _);
-            NodeState.AppendEvent($"ACK_RECV id={packet.Payload} matched={matched}");
+            var completed = PersistentTransactionQueue.Complete(packet.Payload);
+            NodeState.AppendEvent($"ACK_RECV id={packet.Payload} matched={matched} durable={completed}");
             return;
         }
 
@@ -589,6 +1161,7 @@ internal static class AndroidNodeTransport
             if (await ReplyPacketAsync(packet.From, rekey, cancellationToken, forceWeak: true))
             {
                 NodeState.AppendEvent($"CRYPTO_REKEY_TX peer={packet.From}");
+                await FlushQueuedDeliveryAsync(packet.From);
             }
             return;
         }
@@ -600,39 +1173,151 @@ internal static class AndroidNodeTransport
             {
                 NodeCryptoState.SetRecoverySecret(packet.From, token);
                 NodeState.AppendEvent($"CRYPTO_REKEY_RX peer={packet.From}");
+                await FlushQueuedDeliveryAsync(packet.From);
             }
             return;
         }
 
-        if (NeedsAck(packet))
+        if (packet.Category == "CONTROL" && packet.Type == "CRYPTO_OFFER")
         {
-            if (await ReplyPacketAsync(packet.From, BuildAck(packet), cancellationToken))
+            var offer = ParseControlField(packet.Payload, "offer");
+            if (offer.Length > 0)
+            {
+                var accepted = NodeCryptoState.AcceptSecretOffer(packet.From, offer);
+                NodeState.AppendEvent(accepted.Status);
+                if (accepted.Success)
+                {
+                    var accept = BuildPacket(packet.From, "CONTROL", "CRYPTO_ACCEPT", $"nonce:{accepted.Nonce}\n", 2);
+                    if (await ReplyPacketAsync(packet.From, accept, cancellationToken, forceWeak: true))
+                    {
+                        NodeState.AppendEvent($"CRYPTO_ACCEPT_TX peer={packet.From}");
+                    }
+                }
+            }
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "CRYPTO_ACCEPT")
+        {
+            var nonce = ParseControlField(packet.Payload, "nonce");
+            if (nonce.Length > 0)
+            {
+                NodeState.AppendEvent(NodeCryptoState.CompleteSecretAccept(packet.From, nonce));
+                var cryptoState = NodeCryptoState.GetPeerState(packet.From);
+                if (cryptoState.OutboundStrong && cryptoState.PendingWordHash.Length == 0)
+                {
+                    var retried = await RetryAllMailAsync(cancellationToken);
+                    retried += await RetryAllMailReceiptsAsync(cancellationToken);
+                    await FlushQueuedDeliveryAsync(packet.From);
+                    if (retried > 0)
+                    {
+                        NodeState.AppendEvent($"MAIL_RETRY_AFTER_CRYPTO {retried}");
+                    }
+                }
+            }
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "CRYPTO_BLOCK")
+        {
+            var secondsText = ParseControlField(packet.Payload, "seconds");
+            if (ulong.TryParse(secondsText, out var blockSeconds) && blockSeconds > 0)
+            {
+                NodeState.AppendEvent(NodeCryptoState.ApplySecretBlock(packet.From, blockSeconds, "CRYPTO_BLOCK_RX"));
+                var ack = BuildPacket(packet.From, "CONTROL", "CRYPTO_BLOCK_ACK", $"seconds:{blockSeconds}\n", 2);
+                if (await ReplyPacketAsync(packet.From, ack, cancellationToken, forceWeak: true))
+                {
+                    NodeState.AppendEvent($"CRYPTO_BLOCK_ACK_TX peer={packet.From}");
+                }
+            }
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "CRYPTO_BLOCK_ACK")
+        {
+            var secondsText = ParseControlField(packet.Payload, "seconds");
+            if (ulong.TryParse(secondsText, out var blockSeconds) && blockSeconds > 0)
+            {
+                NodeState.AppendEvent(NodeCryptoState.ApplySecretBlock(packet.From, blockSeconds, "CRYPTO_BLOCK_ACK_RX"));
+            }
+            return;
+        }
+
+        var needsAck = NeedsAck(packet);
+        var duplicate = RememberInboundPacket(packet.Id);
+        if (needsAck)
+        {
+            if (await ReplyPacketAsync(packet.From, BuildAck(packet), cancellationToken, forceWeak: IsDiscoveryControl(packet)))
             {
                 NodeState.AppendEvent($"ACK_SEND id={packet.Id}");
             }
         }
 
+        if (duplicate)
+        {
+            NodeState.AppendEvent($"DROP_DUPLICATE id={packet.Id} from={packet.From}");
+            return;
+        }
+
         if (packet.Category == "CONTROL" && packet.Type == "BOOTSTRAP_RESPONSE")
         {
-            var saved = NodeState.SaveSuggestedPeers(packet.Payload, packet.Hops + 1);
+            if (packet.Hops != 0) return;
+            var sourceNodeId = session?.DirectPeerNodeId ?? packet.From;
+            var saved = NodeState.SaveSuggestedPeers(packet.Payload, sourceNodeId);
+            if (TryTakePendingProbe(session, packet, out var pending, out var correlation))
+            {
+                var capabilities = ParseControlField(packet.Payload, "capabilities")
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                pending.Completion.TrySetResult(new ProbeResponse(
+                    capabilities.Contains("bootstrap", StringComparer.OrdinalIgnoreCase)));
+                NodeState.AppendEvent($"BOOTSTRAP_RESPONSE_MATCH peer={packet.From} correlation={correlation}");
+                await SendPeersAsync(packet.From, cancellationToken);
+            }
+            else
+            {
+                NodeState.AppendEvent($"BOOTSTRAP_RESPONSE_UNMATCHED peer={packet.From}");
+            }
             NodeState.AppendEvent($"BOOTSTRAP_RESPONSE peers={saved.Parsed} added={saved.Added}");
             return;
         }
 
         if (packet.Category == "CONTROL" && packet.Type == "BOOTSTRAP_REQUEST")
         {
-            if (IsBootstrapMode)
+            if (packet.Hops == 0)
             {
-                var contacts = NodeState.LoadPeers().Take(8).Select(peer => peer.ToString());
-                var payload = "capabilities=chat,relay,artifact-store,bootstrap\\n" +
-                              string.Join("\\n", contacts);
+                NodeState.ObserveBootstrapRequester(sender);
+                var contacts = NodeState.LoadPeers().Select(peer => peer.ToString());
+                var capabilities = IsBootstrapMode
+                    ? "chat,relay,artifact-store,bootstrap"
+                    : "chat,relay,artifact-store";
+                var payload = $"reply_to={packet.Id}\ncapabilities={capabilities}\n" +
+                              string.Join("\n", contacts);
                 var response = BuildPacket(packet.From, "CONTROL", "BOOTSTRAP_RESPONSE", payload, 2);
-                if (await ReplyPacketAsync(packet.From, response, cancellationToken))
+                if (await ReplyPacketAsync(packet.From, response, cancellationToken, forceWeak: true))
                 {
                     NodeState.AppendEvent($"BOOTSTRAP_RESPONSE {packet.From}");
                 }
             }
 
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "REFRESH_REQUEST")
+        {
+            if (packet.Hops == 0)
+            {
+                var response = BuildPacket(packet.From, "CONTROL", "REFRESH_RESPONSE",
+                    $"reply_to={packet.Id}\nreceived_at={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}", 1);
+                if (await ReplyPacketAsync(packet.From, response, cancellationToken, forceWeak: true))
+                    NodeState.AppendEvent($"REFRESH_RESPONSE peer={packet.From}");
+            }
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "REFRESH_RESPONSE")
+        {
+            if (packet.Hops == 0)
+                NodeState.AppendEvent($"REFRESH_CONFIRMED peer={packet.From}");
             return;
         }
 
@@ -658,8 +1343,60 @@ internal static class AndroidNodeTransport
 
         if (packet.Category == "ROUTING" && packet.Type == "PEERS")
         {
-            var saved = NodeState.SaveSuggestedPeers(packet.Payload, packet.Hops + 1);
+            if (packet.Hops != 0) return;
+            var sourceNodeId = session?.DirectPeerNodeId ?? packet.From;
+            var saved = NodeState.SaveSuggestedPeers(packet.Payload, sourceNodeId);
             NodeState.AppendEvent($"PEERS_RECV parsed={saved.Parsed} added={saved.Added}");
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type == "LOOKUP_REQUEST")
+        {
+            if (packet.Hops != 0) return;
+            await HandleLookupRequestAsync(packet, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type == "LOOKUP_RESPONSE")
+        {
+            if (packet.Hops != 0) return;
+            await HandleLookupResponseAsync(packet, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type == "RESOLVE_REQUEST")
+        {
+            if (packet.Hops != 0) return;
+            await HandleResolveRequestAsync(packet, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type == "RESOLVE_RESPONSE")
+        {
+            if (packet.Hops != 0 || session is null) return;
+            await HandleResolveResponseAsync(session, packet, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type == "PUNCH_REQUEST")
+        {
+            if (packet.Hops != 0 || session is null) return;
+            await HandlePunchRequestAsync(session, packet, sender, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type == "PUNCH_READY")
+        {
+            if (packet.Hops != 0 || session is null) return;
+            await HandlePunchReadyAsync(session, packet, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "ROUTING" && packet.Type is
+            AutoRelayProtocol.Open or AutoRelayProtocol.OpenOk or AutoRelayProtocol.Data or AutoRelayProtocol.Close)
+        {
+            if (packet.Hops != 0 || session is null) return;
+            await HandleAutoRelayAsync(session, packet, cancellationToken);
             return;
         }
 
@@ -699,10 +1436,13 @@ internal static class AndroidNodeTransport
                 NodeState.AppendEvent($"MAIL_INBOX {mail.Id} from {mail.From}");
                 var receipt = await MailStore.CreateReceiptAsync(mail, nodeId, "received", cancellationToken);
                 var receiptPacket = BuildPacket(mail.From, "MAIL", "MAIL_RECEIPT", MailStore.Serialize(receipt), 5);
-                if (await ReplyPacketAsync(mail.From, receiptPacket, cancellationToken))
+                if (await SubmitTransactionAsync(receiptPacket, cancellationToken))
                 {
-                    PendingAcks[receiptPacket.Id] = receiptPacket;
                     NodeState.AppendEvent($"MAIL_RECEIPT_TX mail_id={mail.Id} to={mail.From} status=received");
+                }
+                else
+                {
+                    NodeState.AppendEvent($"MAIL_RECEIPT_QUEUED mail_id={mail.Id} to={mail.From}");
                 }
             }
             else
@@ -834,10 +1574,601 @@ internal static class AndroidNodeTransport
         }
     }
 
+    private static async Task HandleLookupRequestAsync(NodePacket packet, CancellationToken cancellationToken)
+    {
+        var lookupNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!LookupProtocol.TryParseRequest(packet.Payload, out var request) ||
+            request.Forwarded > request.ForwardLimit ||
+            request.CreatedAt < lookupNow - 300 || request.CreatedAt > lookupNow + 60)
+        {
+            NodeState.AppendEvent($"LOOKUP_REJECT from={packet.From}");
+            return;
+        }
+        CleanupLookupState();
+        if (!SeenLookups.TryAdd(request.QueryId, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+        {
+            NodeState.AppendEvent($"LOOKUP_DUP query={request.QueryId} from={packet.From}");
+            return;
+        }
+        LookupReversePaths[request.QueryId] = new LookupReversePath(
+            packet.From, request.OriginNodeId, DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds());
+
+        var local = BuildLocalLookupResponses(request).ToList();
+        if (local.Count == 0)
+            local.Add(new LookupResponse(request.QueryId, request.OriginNodeId, request.TargetNodeId,
+                nodeId, false, string.Empty, 0, 0, false, "none"));
+        foreach (var response in local)
+        {
+            var reply = BuildPacket(packet.From, "ROUTING", "LOOKUP_RESPONSE", response.Serialize(), 2);
+            await ReplyPacketAsync(packet.From, reply, cancellationToken, forceWeak: true);
+        }
+
+        var localLimit = (int)NetworkRules.Load().LookupForwardLimit;
+        var effectiveLimit = Math.Min(request.ForwardLimit, localLimit);
+        if (request.Forwarded >= effectiveLimit) return;
+        var forwarded = request.ForwardedOnce();
+        foreach (var contact in NodeState.LoadBootstraps()
+                     .Where(item => !item.NodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase) &&
+                                    !item.NodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase) &&
+                                    !item.NodeId.Equals(request.OriginNodeId, StringComparison.OrdinalIgnoreCase))
+                     .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase))
+            await SendLookupRequestToContactAsync(contact, forwarded, cancellationToken);
+        NodeState.AppendEvent($"LOOKUP_FORWARD query={request.QueryId} depth={forwarded.Forwarded}/{effectiveLimit}");
+    }
+
+    private static async Task HandleLookupResponseAsync(NodePacket packet, CancellationToken cancellationToken)
+    {
+        if (!LookupProtocol.TryParseResponse(packet.Payload, out var response))
+        {
+            NodeState.AppendEvent($"LOOKUP_RESPONSE_REJECT from={packet.From}");
+            return;
+        }
+        if (response.Found)
+            NodeState.SaveSuggestedPeers(
+                $"{response.TargetNodeId} {response.Ip} {response.Port}", packet.From);
+        if (response.OriginNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!SeenLookups.ContainsKey(response.QueryId)) return;
+            if (response.Found)
+            {
+                response = response with { ReceivedViaNodeId = packet.From };
+                var results = LookupResults.GetOrAdd(response.QueryId,
+                    _ => new ConcurrentDictionary<string, LookupResponse>(StringComparer.OrdinalIgnoreCase));
+                results[response.ResultKey] = response;
+                NodeState.AppendEvent($"LOOKUP_RESULT query={response.QueryId} target={response.TargetNodeId} observer={response.ObserverNodeId} received_via={response.ReceivedViaNodeId} endpoint={response.Ip}:{response.Port} live={(response.Live ? 1 : 0)} last_seen={response.LastSeen} source={response.Source}");
+            }
+            return;
+        }
+        if (!LookupReversePaths.TryGetValue(response.QueryId, out var reverse)) return;
+        LookupForwardPaths[LookupProtocol.ForwardKey(response.QueryId, response.ObserverNodeId,
+            response.Ip, response.Port, response.Source)] = new LookupForwardPath(
+                packet.From, DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds());
+        var forwarded = BuildPacket(reverse.PreviousHopNodeId, "ROUTING", "LOOKUP_RESPONSE", response.Serialize(), 2);
+        if (await ReplyPacketAsync(reverse.PreviousHopNodeId, forwarded, cancellationToken, forceWeak: true))
+            NodeState.AppendEvent($"LOOKUP_RESPONSE_FORWARD query={response.QueryId} to={reverse.PreviousHopNodeId}");
+    }
+
+    private static async Task HandleResolveRequestAsync(NodePacket packet, CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!LookupProtocol.TryParseResolveRequest(packet.Payload, out var request) ||
+            request.CreatedAt < now - 300 || request.CreatedAt > now + 60)
+        {
+            NodeState.AppendEvent($"RESOLVE_REJECT from={packet.From}");
+            return;
+        }
+        ResolveReversePaths[request.ResolveId] = new ResolveReversePath(
+            packet.From, request.OriginNodeId, now + 300);
+
+        if (request.ObserverNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            var evidenceRequest = new LookupRequest(request.QueryId, request.OriginNodeId,
+                request.TargetNodeId, "resolve", 0, 0, request.CreatedAt);
+            var stillKnown = SeenLookups.ContainsKey(request.QueryId) &&
+                BuildLocalLookupResponses(evidenceRequest).Any(item => item.Found &&
+                    item.Ip == request.Ip && item.Port == request.Port && item.Source == request.Source);
+            if (!stillKnown)
+            {
+                await SendResolveResponseAsync(packet.From,
+                    new ResolveResponse(request.ResolveId, request.OriginNodeId, request.TargetNodeId,
+                        false, "candidate_no_longer_known"), cancellationToken);
+                return;
+            }
+            var success = false;
+            var reason = "target_unreachable";
+            try
+            {
+                var targetSession = AndroidRouteManager.Find(request.TargetNodeId);
+                if (targetSession is null || !targetSession.IsConnected || !targetSession.IsDirectPeer(request.TargetNodeId))
+                    targetSession = await GetOrConnectSessionAsync(
+                        new BootstrapEntry(request.TargetNodeId, request.Ip, request.Port), cancellationToken, requireDirect: true);
+                AndroidRouteManager.Bind(request.TargetNodeId, targetSession);
+                success = true;
+                reason = "ok";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                reason = ex is SocketException ? "target_connect_failed" : "target_route_failed";
+            }
+            await SendResolveResponseAsync(packet.From,
+                new ResolveResponse(request.ResolveId, request.OriginNodeId, request.TargetNodeId, success, reason),
+                cancellationToken);
+            NodeState.AppendEvent($"RESOLVE_EDGE id={request.ResolveId} target={request.TargetNodeId} success={(success ? 1 : 0)}");
+            return;
+        }
+
+        if (!LookupForwardPaths.TryGetValue(request.ForwardKey, out var path) || path.ExpiresAt < now ||
+            AndroidRouteManager.Find(path.NextHopNodeId) is not { IsConnected: true } next)
+        {
+            await SendResolveResponseAsync(packet.From,
+                new ResolveResponse(request.ResolveId, request.OriginNodeId, request.TargetNodeId, false, "lookup_path_expired"),
+                cancellationToken);
+            return;
+        }
+        PendingResolveRoutes[request.ResolveId] = new PendingResolveRoute(
+            request.TargetNodeId, path.NextHopNodeId, now + 300);
+        await next.SendAsync(BuildPacket(path.NextHopNodeId, "ROUTING", "RESOLVE_REQUEST", request.Serialize(), 2),
+            cancellationToken, forceWeak: true);
+        NodeState.AppendEvent($"RESOLVE_FORWARD id={request.ResolveId} target={request.TargetNodeId} to={path.NextHopNodeId}");
+    }
+
+    private static async Task HandleResolveResponseAsync(
+        NodeSession downstreamSession, NodePacket packet, CancellationToken cancellationToken)
+    {
+        if (!LookupProtocol.TryParseResolveResponse(packet.Payload, out var response))
+        {
+            NodeState.AppendEvent($"RESOLVE_RESPONSE_REJECT from={packet.From}");
+            return;
+        }
+        if (!PendingResolveRoutes.TryGetValue(response.ResolveId, out var expected) ||
+            !expected.TargetNodeId.Equals(response.TargetNodeId, StringComparison.OrdinalIgnoreCase) ||
+            !expected.NextHopNodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase))
+        {
+            NodeState.AppendEvent($"RESOLVE_RESPONSE_REJECT unexpected id={response.ResolveId} from={packet.From}");
+            return;
+        }
+        PendingResolveRoutes.TryRemove(response.ResolveId, out _);
+        if (response.Success) AndroidRouteManager.Bind(response.TargetNodeId, downstreamSession);
+        if (response.OriginNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!PendingResolves.TryGetValue(response.ResolveId, out var completion))
+            {
+                NodeState.AppendEvent($"RESOLVE_RESPONSE_REJECT unexpected id={response.ResolveId} from={packet.From}");
+                return;
+            }
+            completion.TrySetResult(response);
+            NodeState.AppendEvent($"RESOLVE_DONE id={response.ResolveId} target={response.TargetNodeId} success={(response.Success ? 1 : 0)} next_hop={packet.From} reason={response.Reason}");
+            return;
+        }
+        if (!ResolveReversePaths.TryGetValue(response.ResolveId, out var reverse)) return;
+        await SendResolveResponseAsync(reverse.PreviousHopNodeId, response, cancellationToken);
+    }
+
+    private static async Task SendResolveResponseAsync(
+        string nextHopNodeId, ResolveResponse response, CancellationToken cancellationToken)
+    {
+        var packet = BuildPacket(nextHopNodeId, "ROUTING", "RESOLVE_RESPONSE", response.Serialize(), 2);
+        await ReplyPacketAsync(nextHopNodeId, packet, cancellationToken, forceWeak: true);
+    }
+
+    private static async Task HandlePunchRequestAsync(
+        NodeSession incoming, NodePacket packet, BootstrapEntry sender,
+        CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!PunchProtocol.TryParseRequest(packet.Payload, out var request) ||
+            request.CreatedAt < now - 30 || request.CreatedAt > now + 10)
+        {
+            NodeState.AppendEvent($"PUNCH_REJECT from={packet.From}");
+            return;
+        }
+        if (packet.From.Equals(request.OriginNodeId, StringComparison.OrdinalIgnoreCase) &&
+            !PunchTransport.ValidateTicket(request.OriginTicket, request.OriginNodeId,
+                request.OriginIp, request.OriginPort))
+        {
+            NodeState.AppendEvent($"PUNCH_REJECT ticket id={request.PunchId} origin={request.OriginNodeId}");
+            return;
+        }
+        PunchReversePaths[request.PunchId] = new PunchReversePath(packet.From, now + 30);
+        if (request.TargetNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            var observed = await PunchTransport.DiscoverAsync(sender, cancellationToken);
+            if (observed is null)
+            {
+                NodeState.AppendEvent($"PUNCH_FAILED id={request.PunchId} reason=target_observation");
+                return;
+            }
+            PunchTransport.PreparePunch(request.PunchId, request.OriginNodeId,
+                request.OriginIp, request.OriginPort);
+            var ready = new PunchReady(request.PunchId, request.OriginNodeId, nodeId,
+                observed.Ip, observed.Port, observed.Ticket, now);
+            await incoming.SendAsync(BuildPacket(packet.From, "ROUTING", "PUNCH_READY", ready.Serialize(), 2),
+                cancellationToken, forceWeak: true);
+            NodeState.AppendEvent($"PUNCH_READY id={request.PunchId} origin={request.OriginNodeId} observed={observed.Ip}:{observed.Port}");
+            return;
+        }
+        var next = AndroidRouteManager.Find(request.TargetNodeId);
+        if (next is null || !next.IsConnected || ReferenceEquals(next, incoming))
+        {
+            NodeState.AppendEvent($"PUNCH_FAILED id={request.PunchId} reason=no_forward_route");
+            return;
+        }
+        await next.SendAsync(BuildPacket(request.TargetNodeId, "ROUTING", "PUNCH_REQUEST", request.Serialize(), 2),
+            cancellationToken, forceWeak: true);
+        NodeState.AppendEvent($"PUNCH_FORWARD id={request.PunchId} target={request.TargetNodeId}");
+    }
+
+    private static async Task HandlePunchReadyAsync(
+        NodeSession incoming, NodePacket packet, CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!PunchProtocol.TryParseReady(packet.Payload, out var ready) ||
+            ready.CreatedAt < now - 30 || ready.CreatedAt > now + 10)
+        {
+            NodeState.AppendEvent($"PUNCH_READY_REJECT from={packet.From}");
+            return;
+        }
+        if (packet.From.Equals(ready.TargetNodeId, StringComparison.OrdinalIgnoreCase) &&
+            !PunchTransport.ValidateTicket(ready.TargetTicket, ready.TargetNodeId,
+                ready.TargetIp, ready.TargetPort))
+        {
+            NodeState.AppendEvent($"PUNCH_READY_REJECT ticket id={ready.PunchId}");
+            return;
+        }
+        if (ready.OriginNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            PunchTransport.PreparePunch(ready.PunchId, ready.TargetNodeId,
+                ready.TargetIp, ready.TargetPort);
+            NodeState.AppendEvent($"PUNCH_CANDIDATES_READY id={ready.PunchId} target={ready.TargetNodeId} endpoint={ready.TargetIp}:{ready.TargetPort}");
+            return;
+        }
+        if (!PunchReversePaths.TryGetValue(ready.PunchId, out var reverse) || reverse.ExpiresAt < now)
+        {
+            NodeState.AppendEvent($"PUNCH_READY_REJECT path id={ready.PunchId}");
+            return;
+        }
+        var previous = AndroidRouteManager.Find(reverse.PreviousHopNodeId);
+        if (previous is null || !previous.IsConnected || ReferenceEquals(previous, incoming)) return;
+        await previous.SendAsync(BuildPacket(reverse.PreviousHopNodeId, "ROUTING", "PUNCH_READY", ready.Serialize(), 2),
+            cancellationToken, forceWeak: true);
+    }
+
+    private static async Task<NodeActionResult> OpenAutoRelayAsync(
+        string targetNodeId, CancellationToken cancellationToken)
+    {
+        if (AutoRelayByPeer.TryGetValue(targetNodeId, out var existingId) &&
+            AutoRelayCircuits.TryGetValue(existingId, out var existing) && existing.Active)
+            return new NodeActionResult(true, $"relay circuit already active: {existingId}");
+
+        var next = AndroidRouteManager.Find(targetNodeId);
+        var nextHop = next?.DirectPeerNodeId;
+        if (next is null || !next.IsConnected || string.IsNullOrWhiteSpace(nextHop))
+            return new NodeActionResult(false, "resolved route is required for relay");
+
+        var open = new AutoRelayOpen(GenerateMessageId(), nodeId, targetNodeId,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var circuit = new AutoRelayCircuit(open.CircuitId, nodeId, targetNodeId, null, nextHop);
+        AutoRelayCircuits[open.CircuitId] = circuit;
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        PendingAutoRelays[open.CircuitId] = completion;
+        try
+        {
+            await SendAutoRelayHopAsync(nextHop, AutoRelayProtocol.Open, circuit,
+                open.Serialize(), "forward", 0, cancellationToken);
+            var active = await completion.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            return active
+                ? new NodeActionResult(true, $"relay circuit active: {open.CircuitId}")
+                : new NodeActionResult(false, "relay circuit rejected");
+        }
+        catch (TimeoutException)
+        {
+            AutoRelayCircuits.TryRemove(open.CircuitId, out _);
+            return new NodeActionResult(false, "relay circuit timed out");
+        }
+        finally
+        {
+            PendingAutoRelays.TryRemove(open.CircuitId, out _);
+        }
+    }
+
+    private static async Task HandleAutoRelayAsync(
+        NodeSession incoming, NodePacket packet, CancellationToken cancellationToken)
+    {
+        if (!AutoRelayProtocol.TryParse(packet.Reason, out var open))
+        {
+            NodeState.AppendEvent($"AUTO_RELAY_REJECT malformed from={packet.From}");
+            return;
+        }
+        if (!packet.RelayId.Equals(open.CircuitId, StringComparison.Ordinal) ||
+            !packet.ClientNodeId.Equals(open.OriginNodeId, StringComparison.OrdinalIgnoreCase) ||
+            !packet.ExitNodeId.Equals(open.TargetNodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            NodeState.AppendEvent($"AUTO_RELAY_REJECT metadata from={packet.From}");
+            return;
+        }
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (open.CreatedAt < now - 600 || open.CreatedAt > now + 30 || packet.HopCount is < 0 or > 8)
+        {
+            NodeState.AppendEvent($"AUTO_RELAY_REJECT age_or_hops circuit={open.CircuitId}");
+            return;
+        }
+
+        if (packet.Type == AutoRelayProtocol.Open)
+        {
+            if (open.TargetNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+            {
+                var edge = new AutoRelayCircuit(open.CircuitId, open.OriginNodeId,
+                    open.TargetNodeId, packet.From, null) { Active = true };
+                AutoRelayCircuits[open.CircuitId] = edge;
+                AutoRelayByPeer[open.OriginNodeId] = open.CircuitId;
+                await SendAutoRelayHopAsync(packet.From, AutoRelayProtocol.OpenOk, edge,
+                    string.Empty, "reverse", packet.HopCount, cancellationToken);
+                NodeState.AppendEvent($"AUTO_RELAY_EDGE circuit={open.CircuitId} origin={open.OriginNodeId}");
+                return;
+            }
+
+            var next = AndroidRouteManager.Find(open.TargetNodeId);
+            var nextHop = next?.DirectPeerNodeId;
+            if (next is null || !next.IsConnected || string.IsNullOrWhiteSpace(nextHop) ||
+                nextHop.Equals(packet.From, StringComparison.OrdinalIgnoreCase))
+            {
+                NodeState.AppendEvent($"AUTO_RELAY_OPEN_FAIL circuit={open.CircuitId} target={open.TargetNodeId}");
+                return;
+            }
+            var transit = new AutoRelayCircuit(open.CircuitId, open.OriginNodeId,
+                open.TargetNodeId, packet.From, nextHop);
+            AutoRelayCircuits[open.CircuitId] = transit;
+            await SendAutoRelayHopAsync(nextHop, AutoRelayProtocol.Open, transit,
+                string.Empty, "forward", packet.HopCount + 1, cancellationToken);
+            return;
+        }
+
+        if (!AutoRelayCircuits.TryGetValue(open.CircuitId, out var circuit)) return;
+        circuit.LastUsed = now;
+
+        if (packet.Type == AutoRelayProtocol.OpenOk)
+        {
+            if (!string.Equals(packet.From, circuit.NextHopNodeId, StringComparison.OrdinalIgnoreCase)) return;
+            circuit.Active = true;
+            if (circuit.OriginNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+            {
+                AutoRelayByPeer[circuit.TargetNodeId] = circuit.CircuitId;
+                if (PendingAutoRelays.TryGetValue(circuit.CircuitId, out var pending)) pending.TrySetResult(true);
+                NodeState.AppendEvent($"AUTO_RELAY_ACTIVE circuit={circuit.CircuitId} target={circuit.TargetNodeId}");
+                _ = FlushQueuedDeliveryAsync(circuit.TargetNodeId);
+            }
+            else if (circuit.PreviousHopNodeId is { } previous)
+            {
+                await SendAutoRelayHopAsync(previous, AutoRelayProtocol.OpenOk, circuit,
+                    string.Empty, "reverse", packet.HopCount + 1, cancellationToken);
+            }
+            return;
+        }
+
+        if (packet.Type == AutoRelayProtocol.Close)
+        {
+            var nextHop = packet.From.Equals(circuit.PreviousHopNodeId, StringComparison.OrdinalIgnoreCase)
+                ? circuit.NextHopNodeId : circuit.PreviousHopNodeId;
+            AutoRelayCircuits.TryRemove(circuit.CircuitId, out _);
+            AutoRelayByPeer.TryRemove(circuit.OriginNodeId, out _);
+            AutoRelayByPeer.TryRemove(circuit.TargetNodeId, out _);
+            if (nextHop is not null)
+                await SendAutoRelayHopAsync(nextHop, AutoRelayProtocol.Close, circuit,
+                    string.Empty, packet.Direction, packet.HopCount + 1, cancellationToken);
+            return;
+        }
+
+        if (packet.Type != AutoRelayProtocol.Data || !circuit.Active || string.IsNullOrEmpty(packet.Payload)) return;
+        var forward = packet.Direction == "forward";
+        var expected = forward ? circuit.PreviousHopNodeId : circuit.NextHopNodeId;
+        if (!string.Equals(packet.From, expected, StringComparison.OrdinalIgnoreCase)) return;
+        var terminal = forward ? circuit.TargetNodeId : circuit.OriginNodeId;
+        if (terminal.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var wire = NodePacketSerializer.Deserialize(Convert.FromBase64String(packet.Payload));
+                var unwrap = NodeCryptoEnvelope.UnwrapInboundResult(wire);
+                var expectedFrom = forward ? circuit.OriginNodeId : circuit.TargetNodeId;
+                if (unwrap.RecoveryRequired || !unwrap.Packet.From.Equals(expectedFrom, StringComparison.OrdinalIgnoreCase) ||
+                    !unwrap.Packet.To.Equals(nodeId, StringComparison.OrdinalIgnoreCase)) return;
+                await OnPacketCoreAsync(null, unwrap.Packet, null, cancellationToken, relayed: true);
+            }
+            catch (FormatException) { NodeState.AppendEvent($"AUTO_RELAY_REJECT payload circuit={circuit.CircuitId}"); }
+            return;
+        }
+
+        var onward = forward ? circuit.NextHopNodeId : circuit.PreviousHopNodeId;
+        if (onward is not null)
+            await SendAutoRelayHopAsync(onward, AutoRelayProtocol.Data, circuit,
+                packet.Payload, packet.Direction, packet.HopCount + 1, cancellationToken);
+    }
+
+    private static async Task SendAutoRelayHopAsync(
+        string nextHopNodeId, string type, AutoRelayCircuit circuit, string data,
+        string direction, int hopCount, CancellationToken cancellationToken)
+    {
+        var session = AndroidRouteManager.Find(nextHopNodeId);
+        if (session is null || !session.IsConnected) throw new IOException("relay hop unavailable");
+        var open = new AutoRelayOpen(circuit.CircuitId, circuit.OriginNodeId,
+            circuit.TargetNodeId, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var packet = BuildPacket(nextHopNodeId, "ROUTING", type, data, 2);
+        packet.RelayId = circuit.CircuitId;
+        packet.ClientNodeId = circuit.OriginNodeId;
+        packet.ExitNodeId = circuit.TargetNodeId;
+        packet.Direction = direction;
+        packet.HopCount = hopCount;
+        packet.Reason = open.Serialize();
+        await session.SendAsync(packet, cancellationToken, forceWeak: true);
+    }
+
+    private static async Task<bool> TrySendAutoRelayAsync(
+        string targetNodeId, NodePacket packet, bool forceWeak, CancellationToken cancellationToken)
+    {
+        if (!AutoRelayByPeer.TryGetValue(targetNodeId, out var circuitId) ||
+            !AutoRelayCircuits.TryGetValue(circuitId, out var circuit) || !circuit.Active) return false;
+        var forward = circuit.OriginNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase);
+        var nextHop = forward ? circuit.NextHopNodeId : circuit.PreviousHopNodeId;
+        if (nextHop is null) return false;
+        var wire = NodeCryptoEnvelope.WrapOutbound(packet, forceWeak);
+        var data = Convert.ToBase64String(NodePacketSerializer.SerializeBytes(wire));
+        try
+        {
+            await SendAutoRelayHopAsync(nextHop, AutoRelayProtocol.Data, circuit, data,
+                forward ? "forward" : "reverse", 0, cancellationToken);
+            circuit.LastUsed = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            NodeState.AppendEvent($"AUTO_RELAY_DATA_TX circuit={circuit.CircuitId} peer={targetNodeId} id={packet.Id}");
+            return true;
+        }
+        catch
+        {
+            circuit.Active = false;
+            AutoRelayByPeer.TryRemove(targetNodeId, out _);
+            return false;
+        }
+    }
+
+    private static IEnumerable<LookupResponse> BuildLocalLookupResponses(LookupRequest request)
+    {
+        var stored = NodeState.LookupCandidates(request.TargetNodeId).ToList();
+        var runtime = AndroidRouteManager.Find(request.TargetNodeId);
+        if (runtime is { IsConnected: true })
+        {
+            var endpoint = runtime.IsDirectPeer(request.TargetNodeId)
+                ? runtime.DirectContact ?? runtime.KnownContact
+                : stored.FirstOrDefault()?.Endpoint;
+            if (endpoint is not null && PeerKnowledge.IsValid(endpoint))
+                yield return new LookupResponse(request.QueryId, request.OriginNodeId, request.TargetNodeId,
+                    nodeId, true, endpoint.Ip, endpoint.Port, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), true, "runtime");
+        }
+        foreach (var candidate in stored)
+            yield return new LookupResponse(request.QueryId, request.OriginNodeId, request.TargetNodeId,
+                nodeId, true, candidate.Endpoint.Ip, candidate.Endpoint.Port,
+                candidate.LastSeen, false, candidate.Source);
+    }
+
+    private static async Task<bool> SendLookupRequestToContactAsync(
+        BootstrapEntry contact, LookupRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var session = await GetOrConnectSessionAsync(contact, cancellationToken);
+            var packet = BuildPacket(contact.NodeId, "ROUTING", "LOOKUP_REQUEST", request.Serialize(), 2);
+            await SendInitialPacketAsync(session, packet, cancellationToken, forceWeak: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            NodeState.AppendEvent($"LOOKUP_SEND_FAIL query={request.QueryId} peer={contact.NodeId} {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void CleanupLookupState()
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
+        foreach (var item in SeenLookups.Where(item => item.Value < cutoff).ToList())
+        {
+            SeenLookups.TryRemove(item.Key, out _);
+            LookupResults.TryRemove(item.Key, out _);
+        }
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var item in LookupReversePaths.Where(item => item.Value.ExpiresAt < now).ToList()) LookupReversePaths.TryRemove(item.Key, out _);
+        foreach (var item in LookupForwardPaths.Where(item => item.Value.ExpiresAt < now).ToList()) LookupForwardPaths.TryRemove(item.Key, out _);
+        foreach (var item in ResolveReversePaths.Where(item => item.Value.ExpiresAt < now).ToList()) ResolveReversePaths.TryRemove(item.Key, out _);
+        foreach (var item in PendingResolveRoutes.Where(item => item.Value.ExpiresAt < now).ToList()) PendingResolveRoutes.TryRemove(item.Key, out _);
+        foreach (var item in PunchReversePaths.Where(item => item.Value.ExpiresAt < now).ToList()) PunchReversePaths.TryRemove(item.Key, out _);
+        foreach (var item in AutoRelayCircuits.Where(item => item.Value.LastUsed + 600 < now).ToList())
+        {
+            AutoRelayCircuits.TryRemove(item.Key, out _);
+            AutoRelayByPeer.TryRemove(item.Value.OriginNodeId, out _);
+            AutoRelayByPeer.TryRemove(item.Value.TargetNodeId, out _);
+        }
+    }
+
     private static bool NeedsAck(NodePacket packet)
     {
         return packet.Category is "DATA" or "PACKAGE" or "CONTROL" or "MAIL" ||
+               packet.Category == "ROUTING" && packet.Type == "PEERS" ||
                packet.Category == "RELAY" && packet.Type is not ("RELAY_DATA" or "RELAY_UDP_DATA");
+    }
+
+    private static bool RememberInboundPacket(string packetId)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!SeenInboundPackets.TryAdd(packetId, now)) return true;
+
+        if (SeenInboundPackets.Count > 10_000)
+        {
+            var cutoff = now - 24 * 60 * 60;
+            foreach (var item in SeenInboundPackets)
+            {
+                if (item.Value < cutoff) SeenInboundPackets.TryRemove(item.Key, out _);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDiscoveryControl(NodePacket packet) =>
+        packet.Category == "CONTROL" &&
+        packet.Type is "BOOTSTRAP_REQUEST" or "BOOTSTRAP_RESPONSE" or "HELLO" or "ACK";
+
+    private static bool IsSubstantivePacket(NodePacket packet) =>
+        packet.Category is "DATA" or "MAIL" or "PACKAGE" or "RELAY";
+
+    private static bool IsCryptoNegotiation(NodePacket packet) =>
+        packet.Category == "CONTROL" &&
+        packet.Type is "CRYPTO_OFFER" or "CRYPTO_ACCEPT" or "CRYPTO_REKEY" or
+            "CRYPTO_BLOCK" or "CRYPTO_BLOCK_ACK" or "ACK_RECOVERY_REQUIRED";
+
+    private static async Task<bool> EnsureTopsecureStrongAsync(
+        string targetNodeId,
+        NodePacket packet,
+        CancellationToken cancellationToken,
+        bool forceWeak)
+    {
+        _ = forceWeak;
+        if (IsCryptoNegotiation(packet) ||
+            !NodeCryptoState.EffectiveTopsecure(targetNodeId))
+        {
+            return true;
+        }
+
+        var state = NodeCryptoState.GetPeerState(targetNodeId);
+        if (state.OutboundStrong && state.PendingWordHash.Length == 0)
+        {
+            return true;
+        }
+
+        if (state.PendingWordHash.Length == 0)
+        {
+            NodeCryptoState.SetSecret(targetNodeId, NodeCryptoState.CreateRandomSecretWord(), 0);
+        }
+        var payload = NodeCryptoState.BuildOfferPayload(targetNodeId);
+        if (payload.Length == 0)
+        {
+            NodeState.AppendEvent($"CRYPTO_AUTO_STRONG_SKIP peer={targetNodeId}");
+            return true;
+        }
+
+        var offer = BuildPacket(targetNodeId, "CONTROL", "CRYPTO_OFFER", payload, 2);
+        if (await PunchTransport.TrySendPacketAsync(targetNodeId, offer, true, cancellationToken) ||
+            await TrySendAutoRelayAsync(targetNodeId, offer, true, cancellationToken))
+        {
+            NodeState.AppendEvent($"CRYPTO_AUTO_STRONG_OFFER peer={targetNodeId}");
+            return true;
+        }
+        var session = AndroidRouteManager.Find(targetNodeId);
+        if (session is null || !session.IsConnected || !session.IsDirectPeer(targetNodeId))
+        {
+            NodeState.AppendEvent($"CRYPTO_AUTO_STRONG_PENDING peer={targetNodeId}");
+            return true;
+        }
+
+        await session.SendAsync(offer, cancellationToken, forceWeak: true);
+        NodeState.AppendEvent($"CRYPTO_AUTO_STRONG_OFFER peer={targetNodeId}");
+        return true;
     }
 
     private static async Task<bool> ReplyPacketAsync(
@@ -846,11 +2177,34 @@ internal static class AndroidNodeTransport
         CancellationToken cancellationToken,
         bool forceWeak = false)
     {
+        if (!await EnsureTopsecureStrongAsync(targetNodeId, packet, cancellationToken, forceWeak))
+        {
+            return false;
+        }
+
         var session = AndroidRouteManager.Find(targetNodeId);
+        var forceRelay = PunchTransport.ForceRelay && IsSubstantivePacket(packet);
+
+        if (!forceRelay && session is { IsConnected: true } && session.IsDirectPeer(targetNodeId))
+        {
+            await session.SendAsync(packet, cancellationToken, forceWeak);
+            return true;
+        }
+
+        if (!forceRelay && await PunchTransport.TrySendPacketAsync(targetNodeId, packet, forceWeak, cancellationToken))
+        {
+            NodeState.AppendEvent($"PUNCH_DATA_TX peer={targetNodeId} type={packet.Category}/{packet.Type}");
+            return true;
+        }
+
+        if (await TrySendAutoRelayAsync(targetNodeId, packet, forceWeak, cancellationToken)) return true;
+
         if (session is null || !session.IsConnected)
         {
             return false;
         }
+
+        if (IsSubstantivePacket(packet)) return false;
 
         await session.SendAsync(packet, cancellationToken, forceWeak);
         return true;
@@ -859,9 +2213,10 @@ internal static class AndroidNodeTransport
     private static Task SendInitialPacketAsync(
         NodeSession session,
         NodePacket packet,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceWeak = false)
     {
-        return session.SendAsync(packet, cancellationToken);
+        return session.SendAsync(packet, cancellationToken, forceWeak);
     }
 
     private static NodePacket BuildBootstrapRequest(string peerNodeId)
@@ -882,6 +2237,66 @@ internal static class AndroidNodeTransport
     private static NodePacket BuildAck(NodePacket original)
     {
         return BuildPacket(original.From, "CONTROL", "ACK", original.Id, 3);
+    }
+
+    private static string ParseControlField(string payload, string name)
+    {
+        var normalized = payload.Replace("\\n", "\n", StringComparison.Ordinal);
+        var colonPrefix = name + ":";
+        var equalsPrefix = name + "=";
+        foreach (var line in normalized.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (line.StartsWith(colonPrefix, StringComparison.Ordinal))
+                return line[colonPrefix.Length..].Trim();
+            if (line.StartsWith(equalsPrefix, StringComparison.Ordinal))
+                return line[equalsPrefix.Length..].Trim();
+        }
+
+        return string.Empty;
+    }
+
+    private static bool TryTakePendingProbe(
+        NodeSession session,
+        NodePacket packet,
+        out PendingProbe pending,
+        out string correlation)
+    {
+        pending = null!;
+        correlation = "none";
+        if (!session.IsDirectPeer(packet.From)) return false;
+
+        var replyTo = ParseControlField(packet.Payload, "reply_to");
+        KeyValuePair<string, PendingProbe> candidate;
+        if (replyTo.Length > 0)
+        {
+            if (!PendingProbes.TryGetValue(replyTo, out var exact) ||
+                !exact.Contact.NodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase))
+                return false;
+            candidate = new KeyValuePair<string, PendingProbe>(replyTo, exact);
+            correlation = "reply_to";
+        }
+        else
+        {
+            var legacy = PendingProbes
+                .Where(item => item.Value.Contact.NodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase))
+                .Take(2)
+                .ToArray();
+            if (legacy.Length != 1) return false;
+            candidate = legacy[0];
+            correlation = "legacy_single_probe";
+        }
+
+        // An exact, unguessable reply_to may legitimately return over another
+        // already authenticated direct session of the same node. Incoming
+        // sessions do not have KnownContact, so endpoint matching is only a
+        // fallback requirement for legacy responses without correlation.
+        if ((correlation != "reply_to" && !session.MatchesKnownEndpoint(candidate.Value.Contact)) ||
+            !PendingProbes.TryRemove(candidate.Key, out var removed) ||
+            !ReferenceEquals(candidate.Value, removed))
+            return false;
+
+        pending = removed;
+        return true;
     }
 
     private static NodePacket BuildPacket(
@@ -1067,6 +2482,7 @@ internal sealed class NodeSession
     }
 
     public BootstrapEntry? KnownContact { get; }
+    public BootstrapEntry? DirectContact { get; private set; }
     public string RemoteIp { get; }
     public int RemotePort { get; }
     public bool IsConnected => client.Connected;
@@ -1074,12 +2490,20 @@ internal sealed class NodeSession
     public bool IsDirectPeer(string nodeId) =>
         string.Equals(DirectPeerNodeId, nodeId, StringComparison.OrdinalIgnoreCase);
 
+    public bool MatchesKnownEndpoint(BootstrapEntry contact) =>
+        KnownContact is not null && PeerKnowledge.SameEndpoint(KnownContact, contact);
+
     public string? DirectPeerNodeId { get; private set; }
 
     public bool TryClaimDirectPeer(string nodeId)
     {
         if (string.IsNullOrEmpty(DirectPeerNodeId)) DirectPeerNodeId = KnownContact?.NodeId ?? nodeId;
         return string.Equals(DirectPeerNodeId, nodeId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void RememberDirectContact(BootstrapEntry contact)
+    {
+        if (IsDirectPeer(contact.NodeId) && PeerKnowledge.IsValid(contact)) DirectContact = contact;
     }
 
     public void Close() => client.Dispose();
@@ -1140,7 +2564,13 @@ internal sealed class NodeSession
                 var unwrap = NodeCryptoEnvelope.UnwrapInboundResult(wirePacket);
                 if (unwrap.RecoveryRequired)
                 {
-                    await SendAsync(BuildRecoveryRequired(wirePacket), cancellationToken, forceWeak: true);
+                    await SendRecoveryRequiredAsync(wirePacket, cancellationToken);
+                    SignalPacketWaiters(receivedPacket: true);
+                    continue;
+                }
+                if (unwrap.Packet.Category == "CRYPTO" && unwrap.Packet.Type == "ENVELOPE")
+                {
+                    NodeState.AppendEvent($"CRYPTO_ENVELOPE_DROP from={wirePacket.From}");
                     SignalPacketWaiters(receivedPacket: true);
                     continue;
                 }
@@ -1179,6 +2609,15 @@ internal sealed class NodeSession
         }
     }
 
+    private async Task SendRecoveryRequiredAsync(NodePacket original, CancellationToken cancellationToken)
+    {
+        var strongOrAuto = BuildRecoveryRequired(original);
+        await SendAsync(strongOrAuto, cancellationToken);
+
+        var weak = BuildRecoveryRequired(original);
+        await SendAsync(weak, cancellationToken, forceWeak: true);
+    }
+
     private static NodePacket BuildRecoveryRequired(NodePacket original) => new()
     {
         Id = $"{AndroidNodeTransport.ActiveNodeId}_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Random.Shared.Next(100000, 999999)}",
@@ -1197,3 +2636,12 @@ internal sealed class NodeSession
 
 internal sealed record NodeActionResult(bool Success, string Message);
 internal sealed record ProbeResult(BootstrapEntry Contact, bool Connected, bool Responded);
+internal sealed record ProbeResponse(bool AdvertisesBootstrap);
+internal sealed record PendingProbe(
+    BootstrapEntry Contact,
+    string Tier,
+    TaskCompletionSource<ProbeResponse> Completion);
+internal sealed record LookupReversePath(string PreviousHopNodeId, string OriginNodeId, long ExpiresAt);
+internal sealed record LookupForwardPath(string NextHopNodeId, long ExpiresAt);
+internal sealed record ResolveReversePath(string PreviousHopNodeId, string OriginNodeId, long ExpiresAt);
+internal sealed record PendingResolveRoute(string TargetNodeId, string NextHopNodeId, long ExpiresAt);

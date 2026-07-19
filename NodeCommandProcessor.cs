@@ -21,14 +21,18 @@ internal static class NodeCommandProcessor
         {
             return command switch
             {
-                "help" => "send, seed, bootstrap, status, routes, peers, secret, topsecure",
+                "help" => "send, seed, bootstrap, status, routes, peers, lookup, resolve, punch, secret, secret-block, topsecure",
                 "send" => await SendAsync(arguments, cancellationToken),
                 "seed" => await StartSeedAsync(),
                 "bootstrap" => EnableBootstrap(arguments),
                 "status" => Status(),
                 "routes" => Routes(),
                 "peers" => Peers(),
-                "secret" => Secret(arguments),
+                "lookup" => await LookupAsync(arguments, cancellationToken),
+                "resolve" => await ResolveAsync(arguments, cancellationToken),
+                "punch" => await PunchAsync(arguments, cancellationToken),
+                "secret" => await SecretAsync(arguments, cancellationToken),
+                "secret-block" => await SecretBlockAsync(arguments, cancellationToken),
                 "topsecure-for-all" or "topsecret-for-all" => TopsecureForAll(arguments),
                 "topsecure" or "topsecret" => Topsecure(arguments),
                 "start" => (await AndroidNodeTransport.StartBootstrapDiscoveryAsync(cancellationToken)).Message,
@@ -94,7 +98,29 @@ internal static class NodeCommandProcessor
                string.Join(',', AndroidNodeTransport.RuntimeNodeIds);
     }
 
-    private static string Secret(string arguments)
+    private static async Task<string> LookupAsync(string arguments, CancellationToken cancellationToken)
+    {
+        var parts = arguments.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0) return "usage: lookup <node_id> [mail|chat|service:name]";
+        return (await AndroidNodeTransport.StartLookupAsync(
+            parts[0], parts.Length == 2 ? parts[1] : "mail", cancellationToken)).Message;
+    }
+
+    private static async Task<string> ResolveAsync(string arguments, CancellationToken cancellationToken)
+    {
+        var target = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        if (target.Length == 0) return "usage: resolve <node_id>";
+        return (await AndroidNodeTransport.StartResolveAsync(target, cancellationToken)).Message;
+    }
+
+    private static async Task<string> PunchAsync(string arguments, CancellationToken cancellationToken)
+    {
+        var target = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        if (target.Length == 0) return "usage: punch <node_id>";
+        return (await AndroidNodeTransport.StartPunchAsync(target, cancellationToken)).Message;
+    }
+
+    private static async Task<string> SecretAsync(string arguments, CancellationToken cancellationToken)
     {
         var parts = arguments.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length < 2)
@@ -108,7 +134,25 @@ internal static class NodeCommandProcessor
             return "usage: secret <node_id> <secret_word> <blocking_time>";
         }
 
-        return NodeCryptoState.SetSecret(parts[0], parts[1], blockSeconds);
+        var status = NodeCryptoState.SetSecret(parts[0], parts[1], blockSeconds);
+        var offer = await AndroidNodeTransport.SendCryptoOfferAsync(parts[0], cancellationToken);
+        if (blockSeconds > 0)
+        {
+            var block = await AndroidNodeTransport.SendCryptoBlockAsync(parts[0], blockSeconds, cancellationToken);
+            status = $"{status}; {block.Message}";
+        }
+        return offer.Success ? status : $"{status}; {offer.Message}";
+    }
+
+    private static async Task<string> SecretBlockAsync(string arguments, CancellationToken cancellationToken)
+    {
+        var parts = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length != 2 || !ulong.TryParse(parts[1], out var blockSeconds))
+        {
+            return "usage: secret-block <node_id> <blocking_time>";
+        }
+
+        return (await AndroidNodeTransport.SendCryptoBlockAsync(parts[0], blockSeconds, cancellationToken)).Message;
     }
 
     private static string TopsecureForAll(string arguments)

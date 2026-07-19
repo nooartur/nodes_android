@@ -10,19 +10,29 @@
     <Nullable>enable</Nullable>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
     <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
+    <!-- Version snapshots live below the repository root but must not be
+         compiled as a second copy of the active MAUI project. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);13072026\**</DefaultItemExcludes>
 </PropertyGroup>
 
 <PropertyGroup Condition="'$(Configuration)' == 'Debug' And '$(TargetFramework)' == 'net10.0-android'">
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
 </PropertyGroup>
 
+<PropertyGroup Condition="'$(Configuration)' == 'Release' And '$(TargetFramework)' == 'net10.0-android'">
+    <!-- .NET 10 marshal-method generation can leave MauiApplication.n_onCreate
+         without a registered JNI implementation on some physical devices. -->
+    <AndroidEnableMarshalMethods>false</AndroidEnableMarshalMethods>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+</PropertyGroup>
+
 
 	<ItemGroup>
 		<!-- App Icon -->
-		<MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appiconfg.svg" Color="#512BD4" />
+		<MauiIcon Include="Resources\AppIcon\noods_icon.png" Color="#35119A" />
 
 		<!-- Splash Screen -->
-		<MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#512BD4" BaseSize="128,128" />
+		<MauiSplashScreen Include="Resources\Splash\noods_splash.png" Color="#35119A" BaseSize="128,128" />
 
 		<!-- Images -->
 		<MauiImage Include="Resources\Images\*" />

@@ -4,6 +4,15 @@ namespace nodes_android;
 
 public sealed class VpnTitleView : ContentView
 {
+    private readonly Image brand = new()
+    {
+        Source = "noods_label.png",
+        HeightRequest = 32,
+        WidthRequest = 130,
+        Aspect = Aspect.AspectFit,
+        HorizontalOptions = LayoutOptions.Start,
+        VerticalOptions = LayoutOptions.Center
+    };
     private readonly Label title = new()
     {
         FontSize = 18,
@@ -39,7 +48,7 @@ public sealed class VpnTitleView : ContentView
                 new ColumnDefinition(GridLength.Star),
                 new ColumnDefinition(GridLength.Auto)
             },
-            Children = { title, badge.Column(1) }
+            Children = { brand, title, badge.Column(1) }
         };
         timer = Dispatcher.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(1);
@@ -50,7 +59,12 @@ public sealed class VpnTitleView : ContentView
 
     private void Refresh()
     {
-        title.Text = Shell.Current?.CurrentPage?.Title ?? "2P2 Node";
+        var page = Shell.Current?.CurrentPage;
+        var pageTitle = page?.Title ?? "2P2 Node";
+        var showBrand = page is MainPage || pageTitle == "Home" || pageTitle == "2P2 Node";
+        brand.IsVisible = showBrand;
+        title.IsVisible = !showBrand;
+        title.Text = pageTitle;
         var state = SystemTunnel.Current.Status.State;
         badge.IsVisible = state is SystemTunnelState.Running or SystemTunnelState.Blocked;
         var blocked = state == SystemTunnelState.Blocked;

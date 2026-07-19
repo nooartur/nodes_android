@@ -12,7 +12,6 @@ internal sealed record NodeState(
     string EventsText,
     string DebugEventsText)
 {
-    private const int EvidenceMedium = 2;
     private const long NormalLogLimit = 10 * 1024 * 1024;
     private const long DebugLogLimit = 2 * 1024 * 1024;
     private static readonly object FileLock = new();
@@ -91,8 +90,10 @@ internal sealed record NodeState(
     {
         var state = LoadOrCreate();
         var bootstrapIds = LoadBootstraps().Select(item => item.NodeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return LoadContacts("peers.dat")
-            .Where(item => item.NodeId != state.NodeId && !bootstrapIds.Contains(item.NodeId))
+        return PeerKnowledge.LoadHard(Path.Combine(GetStorageRoot(), "peers.dat"))
+            .Select(record => record.Peer)
+            .Where(item => !item.NodeId.Equals(state.NodeId, StringComparison.OrdinalIgnoreCase) &&
+                           !bootstrapIds.Contains(item.NodeId))
             .ToList();
     }
 
@@ -130,14 +131,26 @@ internal sealed record NodeState(
         return lines.Length == 0 ? "No messages" : string.Join(Environment.NewLine, lines);
     }
 
-    public static SavePeersResult SaveSuggestedPeers(string payload, int hops = 1)
+    public static SavePeersResult SaveSuggestedPeers(string payload, string sourceNodeId)
     {
         lock (FileLock)
         {
             var parsed = 0;
             var added = 0;
             var state = LoadOrCreate();
-            var bootstrapIds = LoadBootstraps().Select(item => item.NodeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (sourceNodeId.Length != 32 || !sourceNodeId.All(Uri.IsHexDigit))
+                return new SavePeersResult(0, 0, SoftPeerCount);
+
+            var seenEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var bootstrapEndpoints = LoadBootstraps()
+                .Select(PeerKnowledge.EndpointKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var hardPath = Path.Combine(GetStorageRoot(), "peers.dat");
+            var hard = PeerKnowledge.LoadHard(hardPath);
+            var softPath = Path.Combine(GetStorageRoot(), "softpeers.dat");
+            var soft = PeerKnowledge.LoadSoft(softPath);
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var changed = false;
+            var hardChanged = false;
 
             foreach (var rawLine in NormalizePacketText(payload).Split('\n'))
             {
@@ -152,17 +165,47 @@ internal sealed record NodeState(
                     continue;
                 }
 
-                parsed++;
-                if (peer.NodeId == state.NodeId || bootstrapIds.Contains(peer.NodeId))
+                if (!PeerKnowledge.IsValid(peer) ||
+                    peer.NodeId.Equals(state.NodeId, StringComparison.OrdinalIgnoreCase) ||
+                    !seenEndpoints.Add(PeerKnowledge.EndpointKey(peer)))
                 {
                     continue;
                 }
 
-                if (UpsertSoftPeer(peer, EvidenceMedium, Math.Max(1, hops)))
+                parsed++;
+                var key = PeerKnowledge.EndpointKey(peer);
+                if (bootstrapEndpoints.Contains(key)) continue;
+                var hardRecord = hard.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+                if (hardRecord is not null)
                 {
+                    var before = string.Join(',', hardRecord.Sources);
+                    PeerKnowledge.RememberSource(hardRecord.Sources, sourceNodeId);
+                    hardChanged |= !before.Equals(string.Join(',', hardRecord.Sources), StringComparison.Ordinal);
+                    continue;
+                }
+                var existing = soft.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+                if (existing is null)
+                {
+                    existing = new SoftPeerRecord
+                    {
+                        Peer = peer, FirstSeenTime = timestamp, LastSeenTime = timestamp,
+                        Mentions = 1, Failures = 0
+                    };
+                    PeerKnowledge.RememberSource(existing.Sources, sourceNodeId);
+                    soft.Add(existing);
                     added++;
                 }
+                else
+                {
+                    existing.LastSeenTime = timestamp;
+                    existing.Mentions++;
+                    PeerKnowledge.RememberSource(existing.Sources, sourceNodeId);
+                }
+                changed = true;
             }
+
+            if (changed) PeerKnowledge.SaveSoft(softPath, soft);
+            if (hardChanged) PeerKnowledge.SaveHard(hardPath, hard);
 
             var total = CountNonEmptyLines(Path.Combine(GetStorageRoot(), "softpeers.dat"));
             AppendEvent($"SOFTPEERS_SAVE parsed={parsed} added={added} total={total}");
@@ -175,13 +218,44 @@ internal sealed record NodeState(
         lock (FileLock)
         {
             var state = LoadOrCreate();
-            if (!IsAllowedPeer(peer, state.NodeId) || IsBootstrap(peer.NodeId))
+            if (!IsAllowedPeer(peer, state.NodeId))
             {
                 return;
             }
+            if (LoadBootstraps().Any(item => PeerKnowledge.SameEndpoint(item, peer))) return;
+            var hardPath = Path.Combine(GetStorageRoot(), "peers.dat");
+            var hard = PeerKnowledge.LoadHard(hardPath);
+            var known = hard.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+            if (known is not null)
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                if (now - known.LastSeenTime >= 60)
+                {
+                    known.LastSeenTime = now;
+                    PeerKnowledge.RememberSource(known.Sources, peer.NodeId);
+                    PeerKnowledge.SaveHard(hardPath, hard);
+                }
+                return;
+            }
+            UpsertSoftPeer(peer, peer.NodeId, countMention: false);
+        }
+    }
 
-            UpsertContact("peers.dat", peer);
-            UpsertSoftPeer(peer, EvidenceMedium, 1);
+    public static string PrepareActiveProbe(BootstrapEntry peer)
+    {
+        lock (FileLock)
+        {
+            if (LoadBootstraps().Any(item => PeerKnowledge.SameEndpoint(item, peer)))
+                return "bootstrap";
+
+            var hardPath = Path.Combine(GetStorageRoot(), "peers.dat");
+            if (PeerKnowledge.LoadHard(hardPath).Any(item => PeerKnowledge.SameEndpoint(item.Peer, peer)))
+                return "peer";
+
+            var state = LoadOrCreate();
+            if (IsAllowedPeer(peer, state.NodeId))
+                UpsertSoftPeer(peer, peer.NodeId, countMention: false);
+            return "soft";
         }
     }
 
@@ -196,24 +270,199 @@ internal sealed record NodeState(
             }
 
             var normalizedRole = role.Trim().ToLowerInvariant();
-            if (normalizedRole == "bootstrap")
+            // A role declaration is retained as an event but is not trusted as
+            // promotion evidence. Stage 2 performs the active checks.
+            AppendEvent($"HELLO_ROLE {peer.NodeId} {normalizedRole}");
+        }
+    }
+
+    public static IReadOnlyList<BootstrapEntry> LoadOldestSoftPeers(int limit)
+    {
+        if (limit <= 0) return Array.Empty<BootstrapEntry>();
+        lock (FileLock)
+        {
+            return PeerKnowledge.LoadSoft(Path.Combine(GetStorageRoot(), "softpeers.dat"))
+                .OrderBy(record => record.FirstSeenTime)
+                .ThenBy(record => record.Peer.NodeId, StringComparer.OrdinalIgnoreCase)
+                .Take(limit)
+                .Select(record => record.Peer)
+                .ToList();
+        }
+    }
+
+    public static IReadOnlyList<BootstrapEntry> LoadRefreshPeers(int limit = 10)
+    {
+        if (limit <= 0) return Array.Empty<BootstrapEntry>();
+        lock (FileLock)
+        {
+            var records = PeerKnowledge.LoadHard(Path.Combine(GetStorageRoot(), "peers.dat"));
+            var freshCount = Math.Min(5, limit);
+            var oldCount = Math.Max(0, limit - freshCount);
+            return records.OrderByDescending(item => item.LastSeenTime).Take(freshCount)
+                .Concat(records.OrderBy(item => item.LastSeenTime).Take(oldCount))
+                .Select(item => item.Peer)
+                .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase)
+                .Take(limit).ToList();
+        }
+    }
+
+    public static IReadOnlyList<BootstrapEntry> LoadRefreshSoftPeers(int limit = 10)
+    {
+        if (limit <= 0) return Array.Empty<BootstrapEntry>();
+        lock (FileLock)
+        {
+            var records = PeerKnowledge.LoadSoft(Path.Combine(GetStorageRoot(), "softpeers.dat"));
+            var selected = records.OrderByDescending(item => item.Mentions)
+                .ThenByDescending(item => item.Sources.Count).Take(Math.Min(5, limit))
+                .Concat(records.OrderBy(item => item.LastSeenTime).Take(Math.Min(3, Math.Max(0, limit - 5))))
+                .Select(item => item.Peer).ToList();
+            var randomCount = Math.Max(0, limit - 8);
+            for (var i = 0; i < randomCount && records.Count > 0; i++)
+                selected.Add(records[Random.Shared.Next(records.Count)].Peer);
+            return selected
+                .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase)
+                .Take(limit).ToList();
+        }
+    }
+
+    public static IReadOnlyList<LookupCandidate> LookupCandidates(string targetNodeId)
+    {
+        lock (FileLock)
+        {
+            var candidates = new List<LookupCandidate>();
+            candidates.AddRange(LoadBootstraps()
+                .Where(item => item.NodeId.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase))
+                .Select(item => new LookupCandidate(item, 0, false, "bootstrap")));
+            candidates.AddRange(PeerKnowledge.LoadHard(Path.Combine(GetStorageRoot(), "peers.dat"))
+                .Where(item => item.Peer.NodeId.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase))
+                .Select(item => new LookupCandidate(item.Peer, item.LastSeenTime, false, "peer")));
+            candidates.AddRange(PeerKnowledge.LoadSoft(Path.Combine(GetStorageRoot(), "softpeers.dat"))
+                .Where(item => item.Peer.NodeId.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase))
+                .Select(item => new LookupCandidate(item.Peer, item.LastSeenTime, false, "soft")));
+            return candidates
+                .DistinctBy(item => PeerKnowledge.EndpointKey(item.Endpoint), StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    public static void ObserveBootstrapRequester(BootstrapEntry peer)
+    {
+        lock (FileLock)
+        {
+            var state = LoadOrCreate();
+            if (IsAllowedPeer(peer, state.NodeId))
+                UpsertSoftPeer(peer, peer.NodeId, countMention: false);
+        }
+    }
+
+    public static void RecordBootstrapProbeSuccess(BootstrapEntry peer, string tier, bool advertisesBootstrap)
+    {
+        lock (FileLock)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (tier == "bootstrap") return;
+
+            var hardPath = Path.Combine(GetStorageRoot(), "peers.dat");
+            var hard = PeerKnowledge.LoadHard(hardPath);
+            var record = hard.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+            if (tier == "soft")
             {
-                UpsertBootstrap(peer);
-                RemoveContact("peers.dat", peer.NodeId);
-                RemoveContact("softpeers.dat", peer.NodeId);
-            }
-            else if (normalizedRole == "master" && IsHonestIp(peer.Ip))
-            {
-                UpsertContact("peers.dat", peer);
-                RemoveContact("softpeers.dat", peer.NodeId);
-            }
-            else
-            {
-                RemoveContact("peers.dat", peer.NodeId);
-                UpsertSoftPeer(peer, EvidenceMedium, 1);
+                var softPath = Path.Combine(GetStorageRoot(), "softpeers.dat");
+                var soft = PeerKnowledge.LoadSoft(softPath);
+                var observation = soft.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+                if (observation is null) return;
+                soft.Remove(observation);
+                PeerKnowledge.SaveSoft(softPath, soft);
+                record = new HardPeerRecord
+                {
+                    Peer = peer,
+                    FirstSeenTime = observation.FirstSeenTime,
+                    LastSeenTime = now,
+                    Successes = 1,
+                    Failures = 0,
+                    LastFailureTime = 0
+                };
+                foreach (var source in observation.Sources) record.Sources.Add(source);
+                PeerKnowledge.RememberSource(record.Sources, peer.NodeId);
+                hard.Add(record);
+                PeerKnowledge.SaveHard(hardPath, hard);
+                AppendEvent($"PEER_PROMOTE soft peer={peer.NodeId} endpoint={peer.Ip}:{peer.Port}");
+                return;
             }
 
-            AppendEvent($"HELLO_ROLE {peer.NodeId} {normalizedRole}");
+            if (record is null) return;
+            record.Successes++;
+            record.Failures = 0;
+            record.LastSeenTime = now;
+            PeerKnowledge.RememberSource(record.Sources, peer.NodeId);
+            PeerKnowledge.SaveHard(hardPath, hard);
+
+            var rules = NetworkRules.Load();
+            var stableFrom = Math.Max(record.FirstSeenTime, record.LastFailureTime);
+            var stableFor = now - stableFrom;
+            if (advertisesBootstrap && record.Successes >= rules.BootstrapSuccesses &&
+                stableFor >= rules.BootstrapStableHours * 3600 &&
+                !hard.Any(item => item != record && item.Peer.NodeId.Equals(peer.NodeId, StringComparison.OrdinalIgnoreCase)) &&
+                !PeerKnowledge.LoadSoft(Path.Combine(GetStorageRoot(), "softpeers.dat"))
+                    .Any(item => item.Peer.NodeId.Equals(peer.NodeId, StringComparison.OrdinalIgnoreCase)))
+            {
+                UpsertBootstrap(peer);
+                hard.Remove(record);
+                PeerKnowledge.SaveHard(hardPath, hard);
+                AppendEvent($"PEER_PROMOTE bootstrap peer={peer.NodeId} endpoint={peer.Ip}:{peer.Port}");
+            }
+        }
+    }
+
+    public static void RecordBootstrapProbeFailure(BootstrapEntry peer, string tier)
+    {
+        lock (FileLock)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (tier == "bootstrap")
+            {
+                RemoveContact("bootstrap.dat", peer.NodeId);
+                var hardPath = Path.Combine(GetStorageRoot(), "peers.dat");
+                var hard = PeerKnowledge.LoadHard(hardPath);
+                if (!hard.Any(item => PeerKnowledge.SameEndpoint(item.Peer, peer)))
+                {
+                    hard.Add(new HardPeerRecord
+                    {
+                        Peer = peer, FirstSeenTime = now, LastSeenTime = 0,
+                        Successes = 0, Failures = 1, LastFailureTime = now
+                    });
+                }
+                PeerKnowledge.SaveHard(hardPath, hard);
+                AppendEvent($"PEER_DEMOTE bootstrap peer={peer.NodeId} endpoint={peer.Ip}:{peer.Port}");
+                return;
+            }
+
+            if (tier == "peer")
+            {
+                var path = Path.Combine(GetStorageRoot(), "peers.dat");
+                var hard = PeerKnowledge.LoadHard(path);
+                var record = hard.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+                if (record is null) return;
+                record.Successes = 0;
+                record.Failures++;
+                record.LastFailureTime = now;
+                PeerKnowledge.SaveHard(path, hard);
+                var rules = NetworkRules.Load();
+                var failureBase = record.LastSeenTime == 0 ? record.FirstSeenTime : record.LastSeenTime;
+                if (record.Failures >= rules.PeerFailures && now - failureBase >= rules.PeerFailureHours * 3600)
+                    AppendEvent($"LOOKUP_REQUIRED peer={peer.NodeId} failures={record.Failures}");
+                return;
+            }
+
+            if (tier == "soft")
+            {
+                var path = Path.Combine(GetStorageRoot(), "softpeers.dat");
+                var soft = PeerKnowledge.LoadSoft(path);
+                var record = soft.FirstOrDefault(item => PeerKnowledge.SameEndpoint(item.Peer, peer));
+                if (record is null) return;
+                record.Failures++;
+                PeerKnowledge.SaveSoft(path, soft);
+            }
         }
     }
 
@@ -283,27 +532,46 @@ internal sealed record NodeState(
         }
     }
 
-    private static bool UpsertSoftPeer(BootstrapEntry peer, int evidence, int hops)
+    private static bool UpsertSoftPeer(BootstrapEntry peer, string sourceNodeId, bool countMention)
     {
+        if (!PeerKnowledge.IsValid(peer)) return false;
+
+        if (LoadBootstraps().Any(item => PeerKnowledge.SameEndpoint(item, peer))) return false;
+
+        var hardPath = Path.Combine(GetStorageRoot(), "peers.dat");
+        if (PeerKnowledge.LoadHard(hardPath).Any(item => PeerKnowledge.SameEndpoint(item.Peer, peer)))
+            return false;
+
         var path = Path.Combine(GetStorageRoot(), "softpeers.dat");
-        var records = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (File.Exists(path))
+        var records = PeerKnowledge.LoadSoft(path);
+        var existing = records.FirstOrDefault(record => PeerKnowledge.SameEndpoint(record.Peer, peer));
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var added = false;
+        if (existing is null)
         {
-            foreach (var line in File.ReadLines(path).Where(value => !string.IsNullOrWhiteSpace(value)))
+            added = true;
+            existing = new SoftPeerRecord
             {
-                var nodeId = line.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                if (!string.IsNullOrWhiteSpace(nodeId))
-                {
-                    records[nodeId] = line.Trim();
-                }
-            }
+                Peer = peer,
+                FirstSeenTime = timestamp,
+                LastSeenTime = timestamp,
+                Mentions = countMention ? 1 : 0,
+                Failures = 0
+            };
+            PeerKnowledge.RememberSource(existing.Sources, sourceNodeId);
+            records.Add(existing);
+        }
+        else
+        {
+            if (!countMention && timestamp - existing.LastSeenTime < 60)
+                return false;
+            existing.LastSeenTime = timestamp;
+            if (countMention) existing.Mentions++;
+            PeerKnowledge.RememberSource(existing.Sources, sourceNodeId);
         }
 
-        var existed = records.ContainsKey(peer.NodeId);
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        records[peer.NodeId] = $"{peer.NodeId} {peer.Ip} {peer.Port} {evidence} {timestamp} {hops}";
-        File.WriteAllLines(path, records.Values.OrderBy(value => value, StringComparer.Ordinal));
-        return !existed;
+        PeerKnowledge.SaveSoft(path, records);
+        return added;
     }
 
     private static void UpsertContact(string fileName, BootstrapEntry peer)
@@ -327,29 +595,22 @@ internal sealed record NodeState(
 
     private static void PruneReservedContacts(string selfNodeId, string bootstrapText)
     {
-        var reserved = ParseContacts(bootstrapText).Select(item => item.NodeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        reserved.Add(selfNodeId);
+        var bootstraps = ParseContacts(bootstrapText);
+        var peersPath = Path.Combine(GetStorageRoot(), "peers.dat");
+        var hard = PeerKnowledge.LoadHard(peersPath)
+            .Where(record => !record.Peer.NodeId.Equals(selfNodeId, StringComparison.OrdinalIgnoreCase))
+            .Where(record => !bootstraps.Any(bootstrap =>
+                bootstrap.NodeId.Equals(record.Peer.NodeId, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        PeerKnowledge.SaveHard(peersPath, hard);
 
-        foreach (var fileName in new[] { "peers.dat", "softpeers.dat" })
-        {
-            var path = Path.Combine(GetStorageRoot(), fileName);
-            if (!File.Exists(path))
-            {
-                continue;
-            }
-
-            var kept = File.ReadLines(path)
-                .Where(line => !string.IsNullOrWhiteSpace(line))
-                .Where(line =>
-                {
-                    var nodeId = line.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                    return !string.IsNullOrWhiteSpace(nodeId) && !reserved.Contains(nodeId);
-                })
-                .Distinct(StringComparer.Ordinal)
-                .OrderBy(line => line, StringComparer.Ordinal)
-                .ToList();
-            File.WriteAllLines(path, kept);
-        }
+        var softPath = Path.Combine(GetStorageRoot(), "softpeers.dat");
+        var soft = PeerKnowledge.LoadSoft(softPath)
+            .Where(record => !record.Peer.NodeId.Equals(selfNodeId, StringComparison.OrdinalIgnoreCase))
+            .Where(record => !bootstraps.Any(bootstrap => PeerKnowledge.SameEndpoint(bootstrap, record.Peer)))
+            .Where(record => !hard.Any(peer => PeerKnowledge.SameEndpoint(peer.Peer, record.Peer)))
+            .ToList();
+        PeerKnowledge.SaveSoft(softPath, soft);
     }
 
     private static void RemoveContact(string fileName, string nodeId)
@@ -415,7 +676,7 @@ internal sealed record NodeState(
         return nodeId;
     }
 
-    private static string GetStorageRoot()
+    internal static string GetStorageRoot()
     {
         var root = FileSystem.AppDataDirectory;
         Directory.CreateDirectory(root);

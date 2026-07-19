@@ -47,9 +47,19 @@ internal static class LocalCredentialService
     {
         get
         {
-            var record = ReadRecord();
-            var remaining = DateTimeOffset.FromUnixTimeSeconds(record.RetryAfter) - DateTimeOffset.UtcNow;
-            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+            try
+            {
+                var record = ReadRecord();
+                var remaining = DateTimeOffset.FromUnixTimeSeconds(record.RetryAfter) - DateTimeOffset.UtcNow;
+                return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+            }
+            catch (Exception)
+            {
+                // A missing identity with an orphaned credential is a recovery
+                // state, not an application-fatal error. The lock page remains
+                // available so the user can restore a backup or clear app data.
+                return TimeSpan.Zero;
+            }
         }
     }
 

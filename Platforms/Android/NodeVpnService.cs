@@ -216,7 +216,7 @@ internal sealed class NodeVpnService : VpnService
         return new Notification.Builder(this, ChannelId)
             .SetContentTitle("2P2 Node VPN")
             .SetContentText(text)
-            .SetSmallIcon(Resource.Mipmap.appicon)
+            .SetSmallIcon(Resource.Mipmap.noods_icon)
             .SetOngoing(true)
             .SetContentIntent(pending)
             .Build();

@@ -27,7 +27,14 @@ internal sealed class LocalCredentialPage : ContentPage
                     Spacing = 14,
                     Children =
                     {
-                        new Label { Text = "2P2 Node", FontSize = 26, FontAttributes = FontAttributes.Bold },
+                        new Image
+                        {
+                            Source = "noods_label.png",
+                            HeightRequest = 42,
+                            WidthRequest = 168,
+                            Aspect = Aspect.AspectFit,
+                            HorizontalOptions = LayoutOptions.Start
+                        },
                         new Label { Text = "Enter the local credential to start this node." },
                         credential,
                         unlock,

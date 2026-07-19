@@ -1,0 +1,47 @@
+#include "resource.h"
+#include <windows.h>
+
+IDB_PROGRAM_BLE RCDATA "img\\bl.jpg"
+IDB_PROGRAM_LAN RCDATA "img\\lan.jpg"
+IDB_PROGRAM_RELAY RCDATA "img\\vpn.jpg"
+
+IDD_LOCAL_CREDENTIAL DIALOGEX 0, 0, 235, 92
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "2P2 Local Security"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Local credential", IDC_CREDENTIAL_MESSAGE, 10, 10, 215, 12
+    EDITTEXT        IDC_CREDENTIAL_EDIT, 10, 27, 215, 14, ES_PASSWORD | ES_AUTOHSCROLL
+    DEFPUSHBUTTON   "OK", IDOK, 119, 61, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 175, 61, 50, 14
+END
+
+IDD_NETWORK_RULES DIALOGEX 0, 0, 350, 244
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "NETWORK RULES"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Oldest soft peers checked at startup (X)", -1, 10, 11, 245, 12
+    EDITTEXT        IDC_RULE_SOFT_PROBE, 278, 9, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Successful checks for bootstrap (Y, min 8)", -1, 10, 29, 245, 12
+    EDITTEXT        IDC_RULE_BOOTSTRAP_SUCCESSES, 278, 27, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Stable period, hours (Z, min 48)", -1, 10, 47, 245, 12
+    EDITTEXT        IDC_RULE_BOOTSTRAP_HOURS, 278, 45, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Consecutive failures before Lookup (W, min 8)", -1, 10, 65, 245, 12
+    EDITTEXT        IDC_RULE_PEER_FAILURES, 278, 63, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Failure period, hours (T, min 48)", -1, 10, 83, 245, 12
+    EDITTEXT        IDC_RULE_PEER_HOURS, 278, 81, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Failed Lookup cycles before demotion (min 3)", -1, 10, 101, 245, 12
+    EDITTEXT        IDC_RULE_LOOKUP_CYCLES, 278, 99, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Probe timeout, seconds (min 1)", -1, 10, 119, 245, 12
+    EDITTEXT        IDC_RULE_PROBE_TIMEOUT, 278, 117, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Lookup forwarding hops (0-8)", -1, 10, 137, 245, 12
+    EDITTEXT        IDC_RULE_LOOKUP_FORWARD, 278, 135, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Punch attempt, seconds (5-120)", -1, 10, 155, 245, 12
+    EDITTEXT        IDC_RULE_PUNCH_ATTEMPT, 278, 153, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "Punch keepalive, seconds (5-60)", -1, 10, 173, 245, 12
+    EDITTEXT        IDC_RULE_PUNCH_KEEPALIVE, 278, 171, 58, 14, ES_NUMBER | ES_AUTOHSCROLL
+    CONTROL         "Force Relay", IDC_RULE_FORCE_RELAY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 197, 100, 14
+    DEFPUSHBUTTON   "Save rules", IDOK, 225, 218, 58, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 288, 218, 48, 16
+END

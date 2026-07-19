@@ -21,10 +21,13 @@ internal static class SeedService
     private static int selfNodePort;
     private static string selfIp = "127.0.0.1";
     private static int httpPort = DefaultHttpPort;
+    private static string advertisedSeedUrl = string.Empty;
 
     public static bool IsHttpRunning => listener is not null;
-    public static string SeedUrl => IsHttpRunning ? $"http://{selfIp}:{httpPort}/seed.html" : string.Empty;
+    public static string SeedUrl => advertisedSeedUrl;
     public static string SeedFilePath => Path.Combine(FileSystem.AppDataDirectory, "seed.html");
+
+    private static string LocalSeedUrl => $"http://{selfIp}:{httpPort}/seed.html";
 
     internal static void SetHttpPortForTests(int port)
     {
@@ -49,9 +52,14 @@ internal static class SeedService
                 return generated;
             }
 
-            if (File.Exists(EnabledMarkerPath()))
+            if (AndroidNodeTransport.IsBootstrapMode && File.Exists(EnabledMarkerPath()))
             {
                 return StartHttpCore();
+            }
+
+            if (!AndroidNodeTransport.IsBootstrapMode && File.Exists(EnabledMarkerPath()))
+            {
+                File.Delete(EnabledMarkerPath());
             }
 
             return generated;
@@ -75,6 +83,18 @@ internal static class SeedService
             if (!generated.Success)
             {
                 return generated;
+            }
+
+            if (!AndroidNodeTransport.IsBootstrapMode)
+            {
+                var marker = EnabledMarkerPath();
+                if (File.Exists(marker)) File.Delete(marker);
+                return new SeedOperationResult(
+                    true,
+                    string.IsNullOrWhiteSpace(SeedUrl)
+                        ? "seed files ready; bootstrap URL is unavailable"
+                        : "seed files ready; distribution delegated to bootstrap",
+                    SeedUrl);
             }
 
             var started = StartHttpCore();
@@ -163,8 +183,14 @@ internal static class SeedService
 
         try
         {
-            var bootstrapNodes = BuildBootstrapNodes();
-            var artifacts = SelfArtifactStore.LoadArtifacts();
+            var isDistributor = AndroidNodeTransport.IsBootstrapMode;
+            var bootstrapNodes = BuildBootstrapNodes(includeSelf: isDistributor);
+            IReadOnlyList<ArtifactRecord> artifacts = isDistributor
+                ? SelfArtifactStore.LoadArtifacts()
+                : Array.Empty<ArtifactRecord>();
+            advertisedSeedUrl = isDistributor
+                ? LocalSeedUrl
+                : bootstrapNodes.Select(BuildSeedUrl).FirstOrDefault() ?? string.Empty;
             var json = BuildBootstrapJson(bootstrapNodes, artifacts);
             var html = await BuildSeedHtmlAsync(json, cancellationToken);
 
@@ -181,14 +207,29 @@ internal static class SeedService
         }
     }
 
-    private static IReadOnlyList<SeedBootstrapNode> BuildBootstrapNodes()
+    private static IReadOnlyList<SeedBootstrapNode> BuildBootstrapNodes(bool includeSelf)
     {
-        var nodes = NodeState.LoadBootstraps()
-            .ToDictionary(item => item.NodeId, item => new SeedBootstrapNode(item.NodeId, item.Ip, item.Port, httpPort),
-                StringComparer.OrdinalIgnoreCase);
-        nodes[selfNodeId] = new SeedBootstrapNode(selfNodeId, selfIp, selfNodePort, httpPort);
-        return nodes.Values.OrderBy(item => item.NodeId, StringComparer.Ordinal).ToList();
+        var nodes = new List<SeedBootstrapNode>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in NodeState.LoadBootstraps())
+        {
+            if (seen.Add(item.NodeId))
+            {
+                nodes.Add(new SeedBootstrapNode(item.NodeId, item.Ip, item.Port, httpPort));
+            }
+        }
+
+        if (includeSelf)
+        {
+            nodes.RemoveAll(item => item.NodeId.Equals(selfNodeId, StringComparison.OrdinalIgnoreCase));
+            nodes.Insert(0, new SeedBootstrapNode(selfNodeId, selfIp, selfNodePort, httpPort));
+        }
+
+        return nodes;
     }
+
+    private static string BuildSeedUrl(SeedBootstrapNode node) =>
+        $"http://{node.Ip}:{node.HttpPort}/seed.html";
 
     private static string BuildBootstrapJson(
         IReadOnlyList<SeedBootstrapNode> bootstrapNodes,
@@ -205,7 +246,7 @@ internal static class SeedService
                 port = node.Port,
                 http_port = node.HttpPort,
                 endpoint = $"{node.Ip}:{node.Port}",
-                seed_url = $"http://{node.Ip}:{node.HttpPort}/seed.html",
+                seed_url = BuildSeedUrl(node),
                 bootstrap_json_url = $"http://{node.Ip}:{node.HttpPort}/bootstrap.json"
             }),
             artifacts = artifacts.Select(artifact => new
@@ -266,6 +307,11 @@ internal static class SeedService
 
     private static SeedOperationResult StartHttpCore()
     {
+        if (!AndroidNodeTransport.IsBootstrapMode)
+        {
+            return new SeedOperationResult(false, "only a bootstrap node may distribute artifacts", SeedUrl);
+        }
+
         if (listener is not null)
         {
             return new SeedOperationResult(true, "seed HTTP already running", SeedUrl);
@@ -355,6 +401,13 @@ internal static class SeedService
                 const string museumPrefix = "/museum/";
                 if (route.StartsWith(museumPrefix, StringComparison.Ordinal))
                 {
+                    if (!AndroidNodeTransport.IsBootstrapMode)
+                    {
+                        await WriteTextResponseAsync(stream, 403, "Forbidden", "text/plain; charset=utf-8",
+                            "Artifact distribution is available through bootstrap nodes only.\n", cancellationToken);
+                        return;
+                    }
+
                     var hash = route[museumPrefix.Length..];
                     if (hash.Length > 0 && hash.All(ch => char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.'))
                     {
@@ -380,7 +433,8 @@ internal static class SeedService
 
     private static string BuildRuntimeBootstrapDat()
     {
-        return string.Join('\n', BuildBootstrapNodes().Select(node => $"{node.NodeId} {node.Ip}:{node.Port}")) + "\n";
+        return string.Join('\n', BuildBootstrapNodes(includeSelf: AndroidNodeTransport.IsBootstrapMode)
+            .Select(node => $"{node.NodeId} {node.Ip}:{node.Port}")) + "\n";
     }
 
     private static async Task WriteFileResponseAsync(

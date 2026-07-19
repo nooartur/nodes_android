@@ -1,3 +1,4 @@
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -59,7 +60,11 @@ internal sealed record MailListEntry(
 internal static class MailStore
 {
     private static readonly SemaphoreSlim Gate = new(1, 1);
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
     private static readonly string[] Folders = { "inbox", "outbox", "sent", "receipts", "relay" };
 
     public static async Task<MailMessage> CreateOutboxAsync(

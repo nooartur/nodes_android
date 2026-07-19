@@ -139,6 +139,7 @@
     <ClCompile Include="bluetooth_seed.cpp" />
     <ClCompile Include="lan_seed.cpp" />
     <ClCompile Include="mail_service.cpp" />
+    <ClCompile Include="picture_identity.cpp" />
     <ClCompile Include="routemanager.cpp" />
     <ClCompile Include="relay.cpp" />
     <ClCompile Include="seed.cpp" />
@@ -155,6 +156,7 @@
     <ClInclude Include="lan_seed.h" />
     <ClInclude Include="mail_service.h" />
     <ClInclude Include="net_platform.h" />
+    <ClInclude Include="picture_identity.h" />
     <ClInclude Include="node.h" />
     <ClInclude Include="packet.h" />
     <ClInclude Include="peer.h" />

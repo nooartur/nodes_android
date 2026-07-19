@@ -169,7 +169,7 @@ internal static class NodeBackupService
     private static IEnumerable<string> CollectFiles()
     {
         var root = FileSystem.AppDataDirectory;
-        foreach (var name in new[] { "identity.dat", "local_credential.json", "bootstrap.dat", "peers.dat", "softpeers.dat", "relay_permissions.dat" })
+        foreach (var name in new[] { "identity.dat", "local_credential.json", "bootstrap.dat", "peers.dat", "softpeers.dat", "network_rules.dat", "relay_permissions.dat", "crypto_state.dat" })
         {
             var path = Path.Combine(root, name);
             if (File.Exists(path)) yield return path;
@@ -178,6 +178,9 @@ internal static class NodeBackupService
         var mail = Path.Combine(root, "mail");
         if (Directory.Exists(mail))
             foreach (var path in Directory.GetFiles(mail, "*", SearchOption.AllDirectories)) yield return path;
+        var transactions = Path.Combine(root, "transactions");
+        if (Directory.Exists(transactions))
+            foreach (var path in Directory.GetFiles(transactions, "*.txn", SearchOption.TopDirectoryOnly)) yield return path;
     }
 
     private static async Task<NodeBackupManifest> ReadManifestAsync(string path, CancellationToken cancellationToken)

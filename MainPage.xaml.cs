@@ -3,6 +3,7 @@ namespace nodes_android;
 public partial class MainPage : ContentPage
 {
     private bool startupDiscoveryStarted;
+    private bool pictureIdentityStarted;
     private readonly IDispatcherTimer refreshTimer;
 
     public MainPage()
@@ -19,6 +20,15 @@ public partial class MainPage : ContentPage
     {
         base.OnAppearing();
         RefreshNodeState();
+        if (!pictureIdentityStarted)
+        {
+            pictureIdentityStarted = true;
+            _ = RefreshPictureIdentityAsync();
+        }
+        else if (File.Exists(PictureIdentityService.OwnPreviewPath))
+        {
+            PictureIdentityButton.Source = PictureIdentityService.FreshSource(PictureIdentityService.OwnPreviewPath);
+        }
         if (startupDiscoveryStarted)
         {
             return;
@@ -72,7 +82,22 @@ public partial class MainPage : ContentPage
     private async void OnProgramsClicked(object? sender, EventArgs e) => await OpenPageAsync(nameof(ProgramsPage));
     private async void OnFilesClicked(object? sender, EventArgs e) => await OpenPageAsync(nameof(FilesPage));
     private async void OnSecurityClicked(object? sender, EventArgs e) =>
-        await OpenPageAsync(nameof(LocalCredentialSettingsPage));
+        await OpenPageAsync(nameof(SecurityPage));
+    private async void OnPictureIdentityClicked(object? sender, EventArgs e) =>
+        await OpenPageAsync(nameof(PictureIdentityPage));
+
+    private async Task RefreshPictureIdentityAsync()
+    {
+        try
+        {
+            var artifact = await PictureIdentityService.EnsureOwnAsync();
+            PictureIdentityButton.Source = PictureIdentityService.FreshSource(artifact.PreviewPath);
+        }
+        catch (Exception ex)
+        {
+            NodeState.Log("PICTURE_IDENTITY_FAIL", ex.GetType().Name + ": " + ex.Message);
+        }
+    }
 
     private async Task RunBootstrapDiscoveryAsync()
     {

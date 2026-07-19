@@ -22,8 +22,8 @@ internal static class NodeCryptoEnvelope
             return packet;
         }
 
-        var peerState = NodeCryptoState.GetPeerState(packet.To);
-        if (forceWeak || IsRecoveryControl(packet))
+        var peerState = OutboundState(NodeCryptoState.GetPeerState(packet.To));
+        if (forceWeak || !peerState.OutboundStrong)
         {
             peerState = WeakState(peerState);
         }
@@ -64,16 +64,20 @@ internal static class NodeCryptoEnvelope
             var nonce = Convert.FromBase64String(fields["nonce"]);
             var ciphertext = Convert.FromBase64String(fields["ciphertext"]);
             var tag = Convert.FromBase64String(fields["tag"]);
-            var peerState = NodeCryptoState.GetPeerState(packet.From);
+            var peerState = InboundState(NodeCryptoState.GetPeerState(packet.From));
             var decrypt = DecryptWithFallback(packet, nonce, ciphertext, tag, peerState);
             if (decrypt.Plaintext is null)
             {
-                return new NodeCryptoUnwrapResult(packet, decrypt.RecoveryRequired);
+                var level = fields.GetValueOrDefault("level", "unknown");
+                var epoch = fields.GetValueOrDefault("epoch", "unknown");
+                var recover = decrypt.RecoveryRequired || level == "strong";
+                NodeState.AppendEvent($"CRYPTO_DECRYPT_FAIL from={packet.From} level={level} epoch={epoch} recovery={(recover ? 1 : 0)}");
+                return new NodeCryptoUnwrapResult(packet, recover);
             }
 
             var inner = NodePacketSerializer.Deserialize(decrypt.Plaintext);
             inner.FromIpFallback(packet);
-            return new NodeCryptoUnwrapResult(inner, false);
+            return new NodeCryptoUnwrapResult(inner, decrypt.RecoveryRequired);
         }
         catch (Exception ex) when (ex is FormatException or CryptographicException or KeyNotFoundException)
         {
@@ -90,9 +94,6 @@ internal static class NodeCryptoEnvelope
 
     private static bool IsEnvelope(NodePacket packet) =>
         packet.Category == EnvelopeCategory && packet.Type == EnvelopeType;
-
-    private static bool IsRecoveryControl(NodePacket packet) =>
-        packet.Category == "CONTROL" && packet.Type is "ACK_RECOVERY_REQUIRED" or "CRYPTO_REKEY";
 
     private static NodePacket BuildOuter(NodePacket inner) => new()
     {
@@ -166,14 +167,8 @@ internal static class NodeCryptoEnvelope
         NodeState.AppendEvent($"SECURITY_FALLBACK weak_after_strong from={packet.From}");
         if (NodeCryptoState.EffectiveTopsecure(packet.From))
         {
-            var inner = NodePacketSerializer.Deserialize(plaintext);
-            if (inner.Category == "CONTROL" && inner.Type == "CRYPTO_REKEY")
-            {
-                return new NodeCryptoDecryptResult(plaintext, false);
-            }
-
-            NodeState.AppendEvent($"ACK_RECOVERY_REQUIRED peer={packet.From} reason=weak_after_strong");
-            return new NodeCryptoDecryptResult(null, true);
+            NodeState.AppendEvent($"TOPSECURE_WEAK_ACCEPTED peer={packet.From} upgrade=scheduled");
+            return new NodeCryptoDecryptResult(plaintext, false);
         }
 
         NodeState.AppendEvent($"TOPSECURE_OFF_ACCEPTED_WEAK peer={packet.From}");
@@ -183,9 +178,21 @@ internal static class NodeCryptoEnvelope
     private static NodeCryptoPeerState WeakState(NodeCryptoPeerState peerState) => peerState with
     {
         CurrentSecretExists = false,
+        OutboundStrong = false,
+        InboundStrong = false,
         LastWordHash = string.Empty,
         SecretEpoch = 0
     };
+
+    private static NodeCryptoPeerState OutboundState(NodeCryptoPeerState peerState) =>
+        peerState.OutboundStrong && peerState.OutboundWordHash.Length > 0
+            ? peerState with { CurrentSecretExists = true, LastWordHash = peerState.OutboundWordHash, SecretEpoch = peerState.OutboundEpoch }
+            : WeakState(peerState);
+
+    private static NodeCryptoPeerState InboundState(NodeCryptoPeerState peerState) =>
+        peerState.InboundStrong && peerState.InboundWordHash.Length > 0
+            ? peerState with { CurrentSecretExists = true, LastWordHash = peerState.InboundWordHash, SecretEpoch = peerState.InboundEpoch }
+            : WeakState(peerState);
 
     private static bool TryDecrypt(
         NodePacket packet,
