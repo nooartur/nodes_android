@@ -12,7 +12,7 @@
     <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
     <!-- Version snapshots live below the repository root but must not be
          compiled as a second copy of the active MAUI project. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);13072026\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);13072026\**;tests\**</DefaultItemExcludes>
 </PropertyGroup>
 
 <PropertyGroup Condition="'$(Configuration)' == 'Debug' And '$(TargetFramework)' == 'net10.0-android'">

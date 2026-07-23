@@ -17,6 +17,17 @@ internal static class AndroidNodeTransport
     private static readonly ConcurrentDictionary<string, LookupReversePath> LookupReversePaths = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, LookupForwardPath> LookupForwardPaths = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, LookupResponse>> LookupResults = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ServiceProviderEntry>> ServiceProviders = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, PendingServiceQuery> PendingServiceQueries = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ServiceLookupResponse>> ServiceLookupResults = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> Capabilities = new(StringComparer.Ordinal)
+    {
+        ["chat"] = 0,
+        ["relay"] = 0,
+        ["artifact-store"] = 0,
+        ["android"] = 0,
+        ["maui"] = 0
+    };
     private static readonly ConcurrentDictionary<string, ResolveReversePath> ResolveReversePaths = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, TaskCompletionSource<ResolveResponse>> PendingResolves = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, PendingResolveRoute> PendingResolveRoutes = new(StringComparer.Ordinal);
@@ -44,6 +55,20 @@ internal static class AndroidNodeTransport
     public static IReadOnlyList<string> RuntimeNodeIds => AndroidRouteManager.NodeIds;
     public static bool IsBootstrapMode => DateTimeOffset.UtcNow.ToUnixTimeSeconds() <
                                           Interlocked.Read(ref bootstrapModeUntil);
+
+    public static bool AddCapability(string capability)
+    {
+        capability = capability.Trim().ToLowerInvariant();
+        return ServiceLookupProtocol.IsValidCapability(capability) &&
+            Capabilities.TryAdd(capability, 0);
+    }
+
+    public static IReadOnlyList<ServiceLookupResponse> GetServiceResults(string queryId)
+    {
+        return ServiceLookupResults.TryGetValue(queryId, out var results)
+            ? results.Values.OrderBy(item => item.ProviderNodeId, StringComparer.Ordinal).ToList()
+            : Array.Empty<ServiceLookupResponse>();
+    }
 
     public static NodeActionResult EnableBootstrapMode(int seconds)
     {
@@ -475,6 +500,47 @@ internal static class AndroidNodeTransport
             $"lookup {targetNodeId}: {found.Count} candidate(s), requested {sent} bootstrap(s)");
     }
 
+    public static async Task<NodeActionResult> StartServiceLookupAsync(
+        string capability,
+        CancellationToken cancellationToken = default)
+    {
+        capability = capability.Trim().ToLowerInvariant();
+        if (!ServiceLookupProtocol.IsValidCapability(capability))
+            return new NodeActionResult(false, "invalid service capability");
+        await EnsureNodeStartedAsync(cancellationToken);
+        CleanupServiceLookupState();
+
+        var queryId = GenerateMessageId();
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var request = new ServiceLookupRequest(queryId, nodeId, capability, now);
+        PendingServiceQueries[queryId] = new PendingServiceQuery(capability, now);
+        var results = ServiceLookupResults.GetOrAdd(queryId,
+            _ => new ConcurrentDictionary<string, ServiceLookupResponse>(StringComparer.OrdinalIgnoreCase));
+
+        if (IsBootstrapMode)
+            foreach (var response in BuildLocalServiceResponses(request))
+                results[response.ProviderNodeId] = response;
+
+        var bootstraps = NodeState.LoadBootstraps()
+            .Where(item => !item.NodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase))
+            .DistinctBy(PeerKnowledge.EndpointKey, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var sent = 0;
+        foreach (var contact in bootstraps)
+            if (await SendServiceLookupRequestAsync(contact, request, cancellationToken)) sent++;
+
+        NodeState.AppendEvent($"SERVICE_LOOKUP_START query={queryId} capability={capability} sent={sent}");
+        var waitSeconds = Math.Clamp(NetworkRules.Load().ProbeTimeoutSeconds, 2, 10);
+        await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellationToken);
+        var found = results.Values.OrderBy(item => item.ProviderNodeId, StringComparer.Ordinal).ToList();
+        NodeState.AppendEvent($"SERVICE_LOOKUP_DONE query={queryId} capability={capability} results={found.Count}");
+        var providers = found.Count == 0
+            ? "none"
+            : string.Join(", ", found.Select(item => $"{item.ProviderNodeId} {item.Ip}:{item.Port}"));
+        return new NodeActionResult(sent > 0 || found.Count > 0,
+            $"service lookup {queryId}: {found.Count} provider(s), requested {sent} bootstrap(s); {providers}");
+    }
+
     public static async Task<NodeActionResult> StartResolveAsync(
         string targetNodeId,
         CancellationToken cancellationToken = default)
@@ -763,6 +829,9 @@ internal static class AndroidNodeTransport
             LookupReversePaths.Clear();
             LookupForwardPaths.Clear();
             LookupResults.Clear();
+            ServiceProviders.Clear();
+            PendingServiceQueries.Clear();
+            ServiceLookupResults.Clear();
             ResolveReversePaths.Clear();
             foreach (var pending in PendingResolves.Values) pending.TrySetCanceled();
             PendingResolves.Clear();
@@ -978,7 +1047,7 @@ internal static class AndroidNodeTransport
             {
                 var session = await GetOrConnectSessionAsync(contact, cancellationToken, requireDirect: true);
                 var packet = BuildPacket(contact.NodeId, "CONTROL", "REFRESH_REQUEST",
-                    $"sent_at={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}", 1);
+                    $"sent_at={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\ncapabilities={CapabilitiesString()}", 1);
                 await SendInitialPacketAsync(session, packet, cancellationToken, forceWeak: true);
                 sent++;
             }
@@ -1286,11 +1355,9 @@ internal static class AndroidNodeTransport
             if (packet.Hops == 0)
             {
                 NodeState.ObserveBootstrapRequester(sender);
+                RememberServiceCapabilities(sender, packet.Payload);
                 var contacts = NodeState.LoadPeers().Select(peer => peer.ToString());
-                var capabilities = IsBootstrapMode
-                    ? "chat,relay,artifact-store,bootstrap"
-                    : "chat,relay,artifact-store";
-                var payload = $"reply_to={packet.Id}\ncapabilities={capabilities}\n" +
+                var payload = $"reply_to={packet.Id}\ncapabilities={CapabilitiesString()}\n" +
                               string.Join("\n", contacts);
                 var response = BuildPacket(packet.From, "CONTROL", "BOOTSTRAP_RESPONSE", payload, 2);
                 if (await ReplyPacketAsync(packet.From, response, cancellationToken, forceWeak: true))
@@ -1306,11 +1373,26 @@ internal static class AndroidNodeTransport
         {
             if (packet.Hops == 0)
             {
+                RememberServiceCapabilities(sender, ParseControlField(packet.Payload, "capabilities"));
                 var response = BuildPacket(packet.From, "CONTROL", "REFRESH_RESPONSE",
                     $"reply_to={packet.Id}\nreceived_at={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}", 1);
                 if (await ReplyPacketAsync(packet.From, response, cancellationToken, forceWeak: true))
                     NodeState.AppendEvent($"REFRESH_RESPONSE peer={packet.From}");
             }
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "SERVICE_LOOKUP_REQUEST")
+        {
+            if (packet.Hops == 0)
+                await HandleServiceLookupRequestAsync(packet, sender, cancellationToken);
+            return;
+        }
+
+        if (packet.Category == "CONTROL" && packet.Type == "SERVICE_LOOKUP_RESPONSE")
+        {
+            if (packet.Hops == 0)
+                HandleServiceLookupResponse(packet, sender);
             return;
         }
 
@@ -1572,6 +1654,126 @@ internal static class AndroidNodeTransport
         {
             NodeState.AppendEvent($"SEND_PEERS peer={targetNodeId}");
         }
+    }
+
+    private static void RememberServiceCapabilities(BootstrapEntry provider, string advertised)
+    {
+        if (!IsBootstrapMode || !PeerKnowledge.IsValid(provider)) return;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var capability in advertised.Split(',',
+                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var normalized = capability.ToLowerInvariant();
+            if (normalized == "bootstrap" || !ServiceLookupProtocol.IsValidCapability(normalized)) continue;
+            var providers = ServiceProviders.GetOrAdd(normalized,
+                _ => new ConcurrentDictionary<string, ServiceProviderEntry>(StringComparer.OrdinalIgnoreCase));
+            providers[provider.NodeId] = new ServiceProviderEntry(provider, now);
+        }
+    }
+
+    private static IEnumerable<ServiceLookupResponse> BuildLocalServiceResponses(
+        ServiceLookupRequest request)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (Capabilities.ContainsKey(request.Capability))
+            yield return new ServiceLookupResponse(request.QueryId, request.OriginNodeId,
+                nodeId, request.Capability, true, nodeId, "127.0.0.1", listenPort, now);
+
+        if (!ServiceProviders.TryGetValue(request.Capability, out var providers)) yield break;
+        foreach (var item in providers.ToArray())
+        {
+            if (item.Value.LastSeen + 300 < now)
+            {
+                providers.TryRemove(item.Key, out _);
+                continue;
+            }
+            yield return new ServiceLookupResponse(request.QueryId, request.OriginNodeId,
+                nodeId, request.Capability, true, item.Value.Provider.NodeId,
+                item.Value.Provider.Ip, item.Value.Provider.Port, item.Value.LastSeen);
+        }
+    }
+
+    private static async Task HandleServiceLookupRequestAsync(
+        NodePacket packet,
+        BootstrapEntry sender,
+        CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!IsBootstrapMode ||
+            !ServiceLookupProtocol.TryParseRequest(packet.Payload, out var request) ||
+            !request.OriginNodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase) ||
+            request.CreatedAt < now - 300 || request.CreatedAt > now + 60)
+        {
+            NodeState.AppendEvent($"SERVICE_LOOKUP_REJECT from={packet.From}");
+            return;
+        }
+
+        var responses = BuildLocalServiceResponses(request).ToList();
+        if (responses.Count == 0)
+            responses.Add(new ServiceLookupResponse(request.QueryId, request.OriginNodeId,
+                nodeId, request.Capability, false, string.Empty, string.Empty, 0, 0));
+        foreach (var response in responses)
+        {
+            var reply = BuildPacket(sender.NodeId, "CONTROL", "SERVICE_LOOKUP_RESPONSE",
+                response.Serialize(), 1);
+            await ReplyPacketAsync(sender.NodeId, reply, cancellationToken, forceWeak: true);
+        }
+        NodeState.AppendEvent($"SERVICE_LOOKUP_RESPONSE query={request.QueryId} capability={request.Capability} providers={responses.Count(item => item.Found)}");
+    }
+
+    private static void HandleServiceLookupResponse(NodePacket packet, BootstrapEntry sender)
+    {
+        if (!ServiceLookupProtocol.TryParseResponse(packet.Payload, out var response) ||
+            !response.OriginNodeId.Equals(nodeId, StringComparison.OrdinalIgnoreCase) ||
+            !response.ObserverNodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase) ||
+            !sender.NodeId.Equals(packet.From, StringComparison.OrdinalIgnoreCase) ||
+            !PendingServiceQueries.TryGetValue(response.QueryId, out var pending) ||
+            !pending.Capability.Equals(response.Capability, StringComparison.Ordinal))
+        {
+            NodeState.AppendEvent($"SERVICE_LOOKUP_RESPONSE_REJECT from={packet.From}");
+            return;
+        }
+        if (!response.Found) return;
+        if (response.ProviderNodeId.Equals(response.ObserverNodeId, StringComparison.OrdinalIgnoreCase))
+            response = response with { Ip = sender.Ip };
+        var results = ServiceLookupResults.GetOrAdd(response.QueryId,
+            _ => new ConcurrentDictionary<string, ServiceLookupResponse>(StringComparer.OrdinalIgnoreCase));
+        results.TryAdd(response.ProviderNodeId, response);
+        NodeState.SaveSuggestedPeers($"{response.ProviderNodeId} {response.Ip} {response.Port}", sender.NodeId);
+        NodeState.AppendEvent($"SERVICE_LOOKUP_RESULT query={response.QueryId} capability={response.Capability} provider={response.ProviderNodeId} endpoint={response.Ip}:{response.Port} observer={response.ObserverNodeId}");
+    }
+
+    private static async Task<bool> SendServiceLookupRequestAsync(
+        BootstrapEntry contact,
+        ServiceLookupRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var session = await GetOrConnectSessionAsync(contact, cancellationToken, requireDirect: true);
+            var packet = BuildPacket(contact.NodeId, "CONTROL", "SERVICE_LOOKUP_REQUEST",
+                request.Serialize(), 1);
+            await SendInitialPacketAsync(session, packet, cancellationToken, forceWeak: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            NodeState.AppendEvent($"SERVICE_LOOKUP_SEND_FAIL query={request.QueryId} peer={contact.NodeId} {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void CleanupServiceLookupState()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var item in PendingServiceQueries.Where(item => item.Value.CreatedAt + 300 < now).ToList())
+        {
+            PendingServiceQueries.TryRemove(item.Key, out _);
+            ServiceLookupResults.TryRemove(item.Key, out _);
+        }
+        foreach (var capability in ServiceProviders)
+            foreach (var provider in capability.Value.Where(item => item.Value.LastSeen + 300 < now).ToList())
+                capability.Value.TryRemove(provider.Key, out _);
     }
 
     private static async Task HandleLookupRequestAsync(NodePacket packet, CancellationToken cancellationToken)
@@ -2112,7 +2314,8 @@ internal static class AndroidNodeTransport
 
     private static bool IsDiscoveryControl(NodePacket packet) =>
         packet.Category == "CONTROL" &&
-        packet.Type is "BOOTSTRAP_REQUEST" or "BOOTSTRAP_RESPONSE" or "HELLO" or "ACK";
+        packet.Type is "BOOTSTRAP_REQUEST" or "BOOTSTRAP_RESPONSE" or
+            "SERVICE_LOOKUP_REQUEST" or "SERVICE_LOOKUP_RESPONSE" or "HELLO" or "ACK";
 
     private static bool IsSubstantivePacket(NodePacket packet) =>
         packet.Category is "DATA" or "MAIL" or "PACKAGE" or "RELAY";
@@ -2221,7 +2424,17 @@ internal static class AndroidNodeTransport
 
     private static NodePacket BuildBootstrapRequest(string peerNodeId)
     {
-        return BuildPacket(peerNodeId, "CONTROL", "BOOTSTRAP_REQUEST", "android,maui", 2);
+        return BuildPacket(peerNodeId, "CONTROL", "BOOTSTRAP_REQUEST", CapabilitiesString(), 2);
+    }
+
+    private static string CapabilitiesString()
+    {
+        var capabilities = Capabilities.Keys
+            .Where(item => !item.Equals("bootstrap", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(item => item, StringComparer.Ordinal)
+            .ToList();
+        if (IsBootstrapMode) capabilities.Add("bootstrap");
+        return string.Join(',', capabilities);
     }
 
     private static NodePacket BuildHello(string peerNodeId)
@@ -2643,5 +2856,7 @@ internal sealed record PendingProbe(
     TaskCompletionSource<ProbeResponse> Completion);
 internal sealed record LookupReversePath(string PreviousHopNodeId, string OriginNodeId, long ExpiresAt);
 internal sealed record LookupForwardPath(string NextHopNodeId, long ExpiresAt);
+internal sealed record ServiceProviderEntry(BootstrapEntry Provider, long LastSeen);
+internal sealed record PendingServiceQuery(string Capability, long CreatedAt);
 internal sealed record ResolveReversePath(string PreviousHopNodeId, string OriginNodeId, long ExpiresAt);
 internal sealed record PendingResolveRoute(string TargetNodeId, string NextHopNodeId, long ExpiresAt);

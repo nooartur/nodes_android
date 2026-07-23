@@ -21,7 +21,7 @@ internal static class NodeCommandProcessor
         {
             return command switch
             {
-                "help" => "send, seed, bootstrap, status, routes, peers, lookup, resolve, punch, secret, secret-block, topsecure",
+                "help" => "send, seed, bootstrap, status, routes, peers, lookup, service-lookup, service-results, capability, resolve, punch, secret, secret-block, topsecure",
                 "send" => await SendAsync(arguments, cancellationToken),
                 "seed" => await StartSeedAsync(),
                 "bootstrap" => EnableBootstrap(arguments),
@@ -29,6 +29,9 @@ internal static class NodeCommandProcessor
                 "routes" => Routes(),
                 "peers" => Peers(),
                 "lookup" => await LookupAsync(arguments, cancellationToken),
+                "service-lookup" => await ServiceLookupAsync(arguments, cancellationToken),
+                "service-results" => ServiceResults(arguments),
+                "capability" => Capability(arguments),
                 "resolve" => await ResolveAsync(arguments, cancellationToken),
                 "punch" => await PunchAsync(arguments, cancellationToken),
                 "secret" => await SecretAsync(arguments, cancellationToken),
@@ -104,6 +107,37 @@ internal static class NodeCommandProcessor
         if (parts.Length == 0) return "usage: lookup <node_id> [mail|chat|service:name]";
         return (await AndroidNodeTransport.StartLookupAsync(
             parts[0], parts.Length == 2 ? parts[1] : "mail", cancellationToken)).Message;
+    }
+
+    private static async Task<string> ServiceLookupAsync(
+        string arguments,
+        CancellationToken cancellationToken)
+    {
+        var capability = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        if (capability.Length == 0) return "usage: service-lookup <capability>";
+        return (await AndroidNodeTransport.StartServiceLookupAsync(capability, cancellationToken)).Message;
+    }
+
+    private static string ServiceResults(string arguments)
+    {
+        var queryId = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        if (queryId.Length == 0) return "usage: service-results <query_id>";
+        var results = AndroidNodeTransport.GetServiceResults(queryId);
+        return results.Count == 0
+            ? "no providers received"
+            : string.Join(Environment.NewLine, results.Select(result =>
+                $"{result.ProviderNodeId} {result.Ip}:{result.Port} capability={result.Capability}"));
+    }
+
+    private static string Capability(string arguments)
+    {
+        var parts = arguments.Split(' ', 2,
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length != 2 || !parts[0].Equals("add", StringComparison.OrdinalIgnoreCase))
+            return "usage: capability add <name>";
+        return AndroidNodeTransport.AddCapability(parts[1])
+            ? $"capability added: {parts[1].ToLowerInvariant()}"
+            : "invalid or already registered capability";
     }
 
     private static async Task<string> ResolveAsync(string arguments, CancellationToken cancellationToken)

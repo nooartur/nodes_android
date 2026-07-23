@@ -1208,7 +1208,7 @@ public sealed class RelayPage : ContentPage
         var tunnels = RelayService.Snapshot();
         tunnelList.Text = tunnels.Count == 0 ? "No relay corridors" : string.Join('\n', tunnels.Select(item =>
             $"{item.PeerNodeId[..Math.Min(12, item.PeerNodeId.Length)]} | {item.Direction} | {item.State}" +
-St            (item.Reason.Length == 0 ? "" : " | " + item.Reason)));
+            (item.Reason.Length == 0 ? "" : " | " + item.Reason)));
         var allowed = RelayService.PermittedClients();
         permissions.Text = allowed.Count == 0 ? "None" : string.Join('\n', allowed);
         var stats = RelayTrafficService.Stats();
