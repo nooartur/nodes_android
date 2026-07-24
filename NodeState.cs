@@ -345,6 +345,48 @@ internal sealed record NodeState(
         }
     }
 
+    public static IReadOnlyList<BootstrapEntry> LoadDeliveryCandidates(string targetNodeId)
+    {
+        lock (FileLock)
+        {
+            var result = new List<BootstrapEntry>();
+            var endpointKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Add(BootstrapEntry peer)
+            {
+                if (!peer.NodeId.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase) ||
+                    !PeerKnowledge.IsValid(peer) ||
+                    !endpointKeys.Add($"{peer.Ip}\n{peer.Port}"))
+                    return;
+                result.Add(peer);
+            }
+
+            // A connected runtime session is handled by AndroidNodeTransport.
+            // Persistent alternatives follow the same order as the C++ node:
+            // verified peers, bootstrap records, then soft observations.
+            foreach (var record in PeerKnowledge.LoadHard(
+                         Path.Combine(GetStorageRoot(), "peers.dat"))
+                         .Where(item => item.Peer.NodeId.Equals(
+                             targetNodeId, StringComparison.OrdinalIgnoreCase))
+                         .OrderByDescending(item => item.LastSeenTime)
+                         .ThenByDescending(item => item.Successes)
+                         .ThenBy(item => item.Failures))
+                Add(record.Peer);
+
+            foreach (var peer in LoadBootstraps())
+                Add(peer);
+
+            foreach (var record in PeerKnowledge.LoadSoft(
+                         Path.Combine(GetStorageRoot(), "softpeers.dat"))
+                         .Where(item => item.Peer.NodeId.Equals(
+                             targetNodeId, StringComparison.OrdinalIgnoreCase))
+                         .OrderByDescending(item => item.LastSeenTime)
+                         .ThenByDescending(item => item.Mentions))
+                Add(record.Peer);
+
+            return result;
+        }
+    }
+
     public static void ObserveBootstrapRequester(BootstrapEntry peer)
     {
         lock (FileLock)

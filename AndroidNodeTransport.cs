@@ -763,7 +763,9 @@ internal static class AndroidNodeTransport
         foreach (var queued in PersistentTransactionQueue.LoadTarget(targetNodeId))
         {
             var item = queued.Packet;
-            if (!await ReplyPacketAsync(targetNodeId, item, lifetime.Token, queued.ForceWeak)) continue;
+            if (!await ReplyPacketAsync(
+                    targetNodeId, item, lifetime.Token, queued.ForceWeak,
+                    Math.Max(0, queued.Attempts))) continue;
             PendingAcks[item.Id] = item;
             PersistentTransactionQueue.MarkAttempt(item.Id);
             NodeState.AppendEvent($"AUTO_ROUTE_FLUSH id={item.Id} target={targetNodeId}");
@@ -779,7 +781,9 @@ internal static class AndroidNodeTransport
             {
                 var packet = queued.Packet;
                 PendingAcks[packet.Id] = packet;
-                var delivered = await ReplyPacketAsync(packet.To, packet, cancellationToken, queued.ForceWeak);
+                var delivered = await ReplyPacketAsync(
+                    packet.To, packet, cancellationToken, queued.ForceWeak,
+                    Math.Max(0, queued.Attempts));
                 PersistentTransactionQueue.MarkAttempt(packet.Id);
                 if (!delivered) _ = RecoverAutomaticRouteAsync(packet.To);
             }
@@ -2378,7 +2382,8 @@ internal static class AndroidNodeTransport
         string targetNodeId,
         NodePacket packet,
         CancellationToken cancellationToken,
-        bool forceWeak = false)
+        bool forceWeak = false,
+        int endpointAttempt = 0)
     {
         if (!await EnsureTopsecureStrongAsync(targetNodeId, packet, cancellationToken, forceWeak))
         {
@@ -2400,6 +2405,10 @@ internal static class AndroidNodeTransport
             return true;
         }
 
+        if (!forceRelay && await TryKnownEndpointAsync(
+                targetNodeId, packet, forceWeak, endpointAttempt, cancellationToken))
+            return true;
+
         if (await TrySendAutoRelayAsync(targetNodeId, packet, forceWeak, cancellationToken)) return true;
 
         if (session is null || !session.IsConnected)
@@ -2411,6 +2420,37 @@ internal static class AndroidNodeTransport
 
         await session.SendAsync(packet, cancellationToken, forceWeak);
         return true;
+    }
+
+    private static async Task<bool> TryKnownEndpointAsync(
+        string targetNodeId,
+        NodePacket packet,
+        bool forceWeak,
+        int endpointAttempt,
+        CancellationToken cancellationToken)
+    {
+        var candidates = NodeState.LoadDeliveryCandidates(targetNodeId);
+        if (candidates.Count == 0) return false;
+        var index = endpointAttempt % candidates.Count;
+        var candidate = candidates[index];
+        NodeState.AppendEvent(
+            $"ENDPOINT_TRY id={packet.Id} peer={targetNodeId} " +
+            $"candidate={index + 1}/{candidates.Count} endpoint={candidate.Ip}:{candidate.Port}");
+        try
+        {
+            var candidateSession = await GetOrConnectSessionAsync(
+                candidate, cancellationToken, requireDirect: true);
+            await candidateSession.SendAsync(packet, cancellationToken, forceWeak);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException ||
+                                   !cancellationToken.IsCancellationRequested)
+        {
+            NodeState.AppendEvent(
+                $"ENDPOINT_FAIL id={packet.Id} peer={targetNodeId} " +
+                $"endpoint={candidate.Ip}:{candidate.Port} error={ex.GetType().Name}");
+            return false;
+        }
     }
 
     private static Task SendInitialPacketAsync(
