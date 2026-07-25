@@ -36,7 +36,33 @@ internal static class PersistentTransactionQueue
     public static IReadOnlyList<PersistentTransaction> LoadTarget(string targetNodeId, int limit = 50)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        return Load(item => item.Packet.To.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase), limit, now);
+        return Load(item =>
+            item.NextAttempt <= now &&
+            item.Packet.To.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase), limit, now);
+    }
+
+    public static IReadOnlyList<PersistentTransaction> ClaimDue(
+        long now, string? targetNodeId = null, int limit = 20)
+    {
+        lock (Gate)
+        {
+            var due = LoadUnlocked(item =>
+                    item.NextAttempt <= now &&
+                    (targetNodeId is null ||
+                     item.Packet.To.Equals(targetNodeId, StringComparison.OrdinalIgnoreCase)),
+                limit, now);
+            foreach (var item in due)
+            {
+                var attempts = item.Attempts + 1;
+                var delay = Math.Min(3600L, 10L * attempts * attempts);
+                Write(PathFor(item.Packet.Id), item with
+                {
+                    Attempts = attempts,
+                    NextAttempt = now + delay
+                });
+            }
+            return due;
+        }
     }
 
     public static void MarkAttempt(string packetId)
@@ -81,21 +107,27 @@ internal static class PersistentTransactionQueue
     {
         lock (Gate)
         {
-            if (!Directory.Exists(QueuePath)) return Array.Empty<PersistentTransaction>();
-            var result = new List<PersistentTransaction>();
-            foreach (var path in Directory.EnumerateFiles(QueuePath, "*.txn"))
-            {
-                if (!TryRead(path, out var item)) continue;
-                if (now - item.CreatedAt >= LifetimeSeconds)
-                {
-                    File.Delete(path);
-                    NodeState.AppendEvent($"TRANSACTION_EXPIRED id={item.Packet.Id} target={item.Packet.To}");
-                    continue;
-                }
-                if (predicate(item)) result.Add(item);
-            }
-            return result.OrderBy(item => item.NextAttempt).ThenBy(item => item.CreatedAt).Take(limit).ToList();
+            return LoadUnlocked(predicate, limit, now);
         }
+    }
+
+    private static IReadOnlyList<PersistentTransaction> LoadUnlocked(
+        Func<PersistentTransaction, bool> predicate, int limit, long now)
+    {
+        if (!Directory.Exists(QueuePath)) return Array.Empty<PersistentTransaction>();
+        var result = new List<PersistentTransaction>();
+        foreach (var path in Directory.EnumerateFiles(QueuePath, "*.txn"))
+        {
+            if (!TryRead(path, out var item)) continue;
+            if (now >= item.CreatedAt && now - item.CreatedAt >= LifetimeSeconds)
+            {
+                File.Delete(path);
+                NodeState.AppendEvent($"TRANSACTION_EXPIRED id={item.Packet.Id} target={item.Packet.To}");
+                continue;
+            }
+            if (predicate(item)) result.Add(item);
+        }
+        return result.OrderBy(item => item.NextAttempt).ThenBy(item => item.CreatedAt).Take(limit).ToList();
     }
 
     private static void Write(string path, PersistentTransaction item)

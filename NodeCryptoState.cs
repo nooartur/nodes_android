@@ -231,6 +231,16 @@ internal static class NodeCryptoState
         lock (FileLock)
         {
             var state = Load();
+            var recoveryHash = Sha256Hex(WordDomain + "\0" + word);
+            var current = state.GetPeer(peerId);
+            if (current.SecretEpoch == 1 &&
+                current.OutboundEpoch == 1 &&
+                current.InboundEpoch == 1 &&
+                current.OutboundStrong &&
+                current.InboundStrong &&
+                current.OutboundWordHash == recoveryHash &&
+                current.InboundWordHash == recoveryHash)
+                return Status(peerId);
             var peer = state.GetPeer(peerId) with
             {
                 SecretEpoch = 1,
@@ -239,9 +249,9 @@ internal static class NodeCryptoState
                 CurrentSecretExists = true,
                 OutboundStrong = true,
                 InboundStrong = true,
-                LastWordHash = Sha256Hex(WordDomain + "\0" + word),
-                OutboundWordHash = Sha256Hex(WordDomain + "\0" + word),
-                InboundWordHash = Sha256Hex(WordDomain + "\0" + word),
+                LastWordHash = recoveryHash,
+                OutboundWordHash = recoveryHash,
+                InboundWordHash = recoveryHash,
                 PendingWordHash = string.Empty,
                 LocalSecretNonce = string.Empty,
                 RemoteSecretNonce = string.Empty,

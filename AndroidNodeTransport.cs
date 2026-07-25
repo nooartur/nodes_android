@@ -37,6 +37,7 @@ internal static class AndroidNodeTransport
     private static readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> PendingAutoRelays = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, byte> AutoRouteMonitors = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, byte> AutoRouteRecoveries = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, long> CryptoRecoveryLast = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, byte> ActiveArtifactTransfers = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, byte> ActiveLanProbes = new(StringComparer.OrdinalIgnoreCase);
     private static CancellationTokenSource lifetime = new();
@@ -760,14 +761,14 @@ internal static class AndroidNodeTransport
 
     private static async Task FlushQueuedDeliveryAsync(string targetNodeId)
     {
-        foreach (var queued in PersistentTransactionQueue.LoadTarget(targetNodeId))
+        foreach (var queued in PersistentTransactionQueue.ClaimDue(
+                     DateTimeOffset.UtcNow.ToUnixTimeSeconds(), targetNodeId, 50))
         {
             var item = queued.Packet;
             if (!await ReplyPacketAsync(
                     targetNodeId, item, lifetime.Token, queued.ForceWeak,
                     Math.Max(0, queued.Attempts))) continue;
             PendingAcks[item.Id] = item;
-            PersistentTransactionQueue.MarkAttempt(item.Id);
             NodeState.AppendEvent($"AUTO_ROUTE_FLUSH id={item.Id} target={targetNodeId}");
         }
     }
@@ -776,7 +777,7 @@ internal static class AndroidNodeTransport
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            foreach (var queued in PersistentTransactionQueue.LoadDue(
+            foreach (var queued in PersistentTransactionQueue.ClaimDue(
                          DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
             {
                 var packet = queued.Packet;
@@ -784,7 +785,6 @@ internal static class AndroidNodeTransport
                 var delivered = await ReplyPacketAsync(
                     packet.To, packet, cancellationToken, queued.ForceWeak,
                     Math.Max(0, queued.Attempts));
-                PersistentTransactionQueue.MarkAttempt(packet.Id);
                 if (!delivered) _ = RecoverAutomaticRouteAsync(packet.To);
             }
             await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
@@ -1228,12 +1228,29 @@ internal static class AndroidNodeTransport
 
         if (packet.Category == "CONTROL" && packet.Type == "ACK_RECOVERY_REQUIRED")
         {
+            if (packet.From.Equals(nodeId, StringComparison.OrdinalIgnoreCase) ||
+                !TryBeginCryptoRecovery(packet.From))
+            {
+                NodeState.AppendEvent($"CRYPTO_RECOVERY_SUPPRESS peer={packet.From}");
+                return;
+            }
+
+            if (string.Compare(nodeId, packet.From, StringComparison.Ordinal) > 0)
+            {
+                var delegated = BuildPacket(
+                    packet.From, "CONTROL", "ACK_RECOVERY_REQUIRED",
+                    "delegate_to_coordinator", 1);
+                if (await ReplyPacketAsync(packet.From, delegated, cancellationToken, forceWeak: true))
+                    NodeState.AppendEvent($"CRYPTO_RECOVERY_DELEGATE peer={packet.From}");
+                return;
+            }
+
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            NodeCryptoState.SetRecoverySecret(packet.From, token);
             var rekey = BuildPacket(packet.From, "CONTROL", "CRYPTO_REKEY", token, 1);
             if (await ReplyPacketAsync(packet.From, rekey, cancellationToken, forceWeak: true))
             {
-                NodeState.AppendEvent($"CRYPTO_REKEY_TX peer={packet.From}");
+                NodeCryptoState.SetRecoverySecret(packet.From, token);
+                NodeState.AppendEvent($"CRYPTO_REKEY_TX peer={packet.From} coordinator={nodeId}");
                 await FlushQueuedDeliveryAsync(packet.From);
             }
             return;
@@ -1241,12 +1258,17 @@ internal static class AndroidNodeTransport
 
         if (packet.Category == "CONTROL" && packet.Type == "CRYPTO_REKEY")
         {
+            if (string.Compare(packet.From, nodeId, StringComparison.Ordinal) >= 0)
+            {
+                NodeState.AppendEvent(
+                    $"CRYPTO_REKEY_REJECT peer={packet.From} coordinator={nodeId}");
+                return;
+            }
             var token = packet.Payload.Trim();
             if (token.Length > 0)
             {
                 NodeCryptoState.SetRecoverySecret(packet.From, token);
                 NodeState.AppendEvent($"CRYPTO_REKEY_RX peer={packet.From}");
-                await FlushQueuedDeliveryAsync(packet.From);
             }
             return;
         }
@@ -2396,6 +2418,9 @@ internal static class AndroidNodeTransport
         if (!forceRelay && session is { IsConnected: true } && session.IsDirectPeer(targetNodeId))
         {
             await session.SendAsync(packet, cancellationToken, forceWeak);
+            if (endpointAttempt != 0)
+                NodeState.AppendEvent(
+                    $"RUNTIME_RETRY id={packet.Id} peer={targetNodeId} attempt={endpointAttempt}");
             return true;
         }
 
@@ -2420,6 +2445,19 @@ internal static class AndroidNodeTransport
 
         await session.SendAsync(packet, cancellationToken, forceWeak);
         return true;
+    }
+
+    private static bool TryBeginCryptoRecovery(string peerNodeId)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        while (true)
+        {
+            if (!CryptoRecoveryLast.TryGetValue(peerNodeId, out var previous))
+                return CryptoRecoveryLast.TryAdd(peerNodeId, now) ||
+                       TryBeginCryptoRecovery(peerNodeId);
+            if (now >= previous && now - previous < 10) return false;
+            if (CryptoRecoveryLast.TryUpdate(peerNodeId, now, previous)) return true;
+        }
     }
 
     private static async Task<bool> TryKnownEndpointAsync(
@@ -2814,6 +2852,18 @@ internal sealed class NodeSession
                 var data = new byte[length];
                 await stream.ReadExactlyAsync(data, cancellationToken);
                 var wirePacket = NodePacketSerializer.Deserialize(data);
+                if (wirePacket.Category == "CRYPTO" &&
+                    wirePacket.Type == "ENVELOPE" &&
+                    !wirePacket.To.Equals(
+                        AndroidNodeTransport.ActiveNodeId,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    NodeState.AppendEvent(
+                        $"CRYPTO_MISDIRECTED_DROP from={wirePacket.From} " +
+                        $"intended={wirePacket.To} local={AndroidNodeTransport.ActiveNodeId}");
+                    SignalPacketWaiters(receivedPacket: true);
+                    continue;
+                }
                 var unwrap = NodeCryptoEnvelope.UnwrapInboundResult(wirePacket);
                 if (unwrap.RecoveryRequired)
                 {
@@ -2864,9 +2914,6 @@ internal sealed class NodeSession
 
     private async Task SendRecoveryRequiredAsync(NodePacket original, CancellationToken cancellationToken)
     {
-        var strongOrAuto = BuildRecoveryRequired(original);
-        await SendAsync(strongOrAuto, cancellationToken);
-
         var weak = BuildRecoveryRequired(original);
         await SendAsync(weak, cancellationToken, forceWeak: true);
     }
