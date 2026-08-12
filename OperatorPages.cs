@@ -951,6 +951,7 @@ public sealed class ProgramsPage : ContentPage
         BackgroundColor = Color.FromArgb("#F7F8FA");
         Content = OperatorUi.PageBody(
             OperatorUi.Heading("Programs"),
+            ProgramPanel("Frolov Chess", "Arena, live games and spectators", nameof(ChessPage)),
             ProgramPanel("Bluetooth Works", "Invite by Bluetooth and send seed.html", nameof(BluetoothPage)),
             ProgramPanel("Local Area Network Beacon", "Scan nearby devices and known ports", nameof(LanBeaconPage)),
             ProgramPanel("Relay / Tunnel", "Visible consent corridors", nameof(RelayPage)));

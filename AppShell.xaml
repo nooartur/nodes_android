@@ -11,8 +11,9 @@
     </Shell.TitleView>
 
     <ShellContent
-        Title="Home"
+        x:Name="RootContent"
+        Title="Noo Nodes"
         ContentTemplate="{DataTemplate local:MainPage}"
-        Route="MainPage" />
+        Route="Home" />
 
 </Shell>

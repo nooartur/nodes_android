@@ -2,10 +2,11 @@
 
 <PropertyGroup>
     <TargetFrameworks>net10.0-android</TargetFrameworks>
+    <Configurations>Debug;Release;NodeRelease</Configurations>
     <OutputType>Exe</OutputType>
     <RootNamespace>nodes_android</RootNamespace>
     <UseMaui>true</UseMaui>
-    <SingleProject>true</SingleProject>
+	<SingleProject>true</SingleProject>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
@@ -13,6 +14,25 @@
     <!-- Version snapshots live below the repository root but must not be
          compiled as a second copy of the active MAUI project. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);13072026\**;tests\**</DefaultItemExcludes>
+</PropertyGroup>
+
+<!--
+    Release is the public Frolov Chess application.  It deliberately has a
+    different Android package id from Noo Nodes, so both applications can be
+    installed on the same phone and keep independent node identities/data.
+
+    NodeRelease builds the ordinary Noo Nodes application from the same tree.
+-->
+<PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <ApplicationTitle>Frolov Chess</ApplicationTitle>
+    <ApplicationId>nodes_android.frolovchess</ApplicationId>
+    <AssemblyName>FrolovChess</AssemblyName>
+</PropertyGroup>
+
+<PropertyGroup Condition="'$(Configuration)' == 'Debug' Or '$(Configuration)' == 'NodeRelease'">
+    <ApplicationTitle>Noo Nodes</ApplicationTitle>
+    <ApplicationId>nodes_android.nodes_android</ApplicationId>
+    <AssemblyName>nodes_android</AssemblyName>
 </PropertyGroup>
 
 <PropertyGroup Condition="'$(Configuration)' == 'Debug' And '$(TargetFramework)' == 'net10.0-android'">
@@ -26,13 +46,27 @@
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
 </PropertyGroup>
 
+<PropertyGroup Condition="'$(Configuration)' == 'NodeRelease' And '$(TargetFramework)' == 'net10.0-android'">
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <AndroidEnableMarshalMethods>false</AndroidEnableMarshalMethods>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+</PropertyGroup>
+
+
+	<ItemGroup Condition="'$(Configuration)' == 'Release'">
+		<!-- A distinct launcher icon makes the standalone Chess APK easy to
+		     distinguish from Noo Nodes when both are installed. -->
+		<MauiIcon Include="Resources\AppIcon\frolov_chess_icon.png" Color="#391480" />
+		<MauiSplashScreen Include="Resources\AppIcon\frolov_chess_icon.png" Color="#391480" BaseSize="128,128" />
+	</ItemGroup>
+
+	<ItemGroup Condition="'$(Configuration)' != 'Release'">
+		<MauiIcon Include="Resources\AppIcon\noods_icon.png" Color="#35119A" />
+		<MauiSplashScreen Include="Resources\Splash\noods_splash.png" Color="#35119A" BaseSize="128,128" />
+	</ItemGroup>
 
 	<ItemGroup>
-		<!-- App Icon -->
-		<MauiIcon Include="Resources\AppIcon\noods_icon.png" Color="#35119A" />
-
-		<!-- Splash Screen -->
-		<MauiSplashScreen Include="Resources\Splash\noods_splash.png" Color="#35119A" BaseSize="128,128" />
 
 		<!-- Images -->
 		<MauiImage Include="Resources\Images\*" />
@@ -47,6 +81,8 @@
 
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
+		<PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.0" />
+		<PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.4" />
 	</ItemGroup>
 
 	<ItemGroup>
@@ -55,6 +91,7 @@
 
 	<ItemGroup Condition="'$(TargetFramework)' == 'net10.0-android'">
 		<AndroidNativeLibrary Include="Native\hev-socks5-tunnel\lib\**\*.so" />
+		<AndroidNativeLibrary Include="Native\noo-chess\lib\**\libnoo_chess_bridge.so" />
 		<AndroidJavaSource Include="Platforms\Android\Java\hev\sockstun\TProxyService.java" />
 		<ProguardConfiguration Include="Platforms\Android\hev-socks5-tunnel.pro" />
 	</ItemGroup>

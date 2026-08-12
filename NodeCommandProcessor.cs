@@ -21,7 +21,7 @@ internal static class NodeCommandProcessor
         {
             return command switch
             {
-                "help" => "send, seed, bootstrap, status, routes, peers, lookup, service-lookup, service-results, capability, resolve, punch, secret, secret-block, topsecure",
+                "help" => "send, seed, bootstrap, status, routes, peers, lookup, service-lookup, service-results, program-bus, chess-core, capability, resolve, punch, secret, secret-block, topsecure",
                 "send" => await SendAsync(arguments, cancellationToken),
                 "seed" => await StartSeedAsync(),
                 "bootstrap" => EnableBootstrap(arguments),
@@ -31,6 +31,8 @@ internal static class NodeCommandProcessor
                 "lookup" => await LookupAsync(arguments, cancellationToken),
                 "service-lookup" => await ServiceLookupAsync(arguments, cancellationToken),
                 "service-results" => ServiceResults(arguments),
+                "program-bus" => ProgramBusStatus(),
+                "chess-core" => NooChessNative.Status(AndroidNodeTransport.ProgramBusPath),
                 "capability" => Capability(arguments),
                 "resolve" => await ResolveAsync(arguments, cancellationToken),
                 "punch" => await PunchAsync(arguments, cancellationToken),
@@ -128,6 +130,9 @@ internal static class NodeCommandProcessor
             : string.Join(Environment.NewLine, results.Select(result =>
                 $"{result.ProviderNodeId} {result.Ip}:{result.Port} capability={result.Capability}"));
     }
+
+    private static string ProgramBusStatus() =>
+        $"program-bus open={(AndroidNodeTransport.IsProgramBusOpen ? 1 : 0)} path={AndroidNodeTransport.ProgramBusPath}";
 
     private static string Capability(string arguments)
     {

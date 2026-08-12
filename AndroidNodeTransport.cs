@@ -40,11 +40,13 @@ internal static class AndroidNodeTransport
     private static readonly ConcurrentDictionary<string, long> CryptoRecoveryLast = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, byte> ActiveArtifactTransfers = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, byte> ActiveLanProbes = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly NodeProgramBus ProgramBus = new();
     private static CancellationTokenSource lifetime = new();
     private static TcpListener? listener;
     private static Task? acceptTask;
     private static Task? refreshTask;
     private static Task? transactionTask;
+    private static Task? programBusTask;
     private static int listenPort;
     private static string nodeId = string.Empty;
     private static long bootstrapModeUntil;
@@ -52,10 +54,16 @@ internal static class AndroidNodeTransport
 
     public static int ListenPort => listenPort;
     public static string ActiveNodeId => nodeId;
+    public static string ProgramBusPath => Path.Combine(
+        Microsoft.Maui.Storage.FileSystem.AppDataDirectory, "program_bus.sqlite");
+    public static bool IsProgramBusOpen => ProgramBus.IsOpen;
     public static int RuntimeRouteCount => AndroidRouteManager.Count;
     public static IReadOnlyList<string> RuntimeNodeIds => AndroidRouteManager.NodeIds;
     public static bool IsBootstrapMode => DateTimeOffset.UtcNow.ToUnixTimeSeconds() <
                                           Interlocked.Read(ref bootstrapModeUntil);
+
+    internal static T WithChessProgramBusAccess<T>(Func<T> action) =>
+        ProgramBus.WithExternalAccess(action);
 
     public static bool AddCapability(string capability)
     {
@@ -855,6 +863,8 @@ internal static class AndroidNodeTransport
             refreshTask = null;
             var stoppingTransactionTask = transactionTask;
             transactionTask = null;
+            var stoppingProgramBusTask = programBusTask;
+            programBusTask = null;
             if (stoppingAcceptTask is not null)
             {
                 try { await stoppingAcceptTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken); }
@@ -873,6 +883,13 @@ internal static class AndroidNodeTransport
                 catch (OperationCanceledException) { }
                 catch (TimeoutException) { }
             }
+            if (stoppingProgramBusTask is not null)
+            {
+                try { await stoppingProgramBusTask.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken); }
+                catch (OperationCanceledException) { }
+                catch (TimeoutException) { }
+            }
+            ProgramBus.Close();
             lifetime.Dispose();
             lifetime = new CancellationTokenSource();
         }
@@ -890,6 +907,16 @@ internal static class AndroidNodeTransport
         }
 
         nodeId = NodeState.LoadOrCreate().NodeId;
+        var busNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!ProgramBus.Open(ProgramBusPath, out var busError) ||
+            !ProgramBus.PublishRuntimeValue("local-node-id", nodeId, busNow, out busError))
+        {
+            NodeState.AppendEvent($"PROGRAM_BUS_START_FAIL {busError}");
+        }
+        else
+        {
+            NodeState.AppendEvent($"PROGRAM_BUS_START native-sqlite=1 path={ProgramBusPath}");
+        }
         NodeShutdownService.ResetAfterStart();
         var artifactResult = await SelfArtifactStore.RegisterInstalledAsync(nodeId, cancellationToken);
         if (!artifactResult.Success)
@@ -911,6 +938,65 @@ internal static class AndroidNodeTransport
         refreshBootstrapCursor = 0;
         refreshTask = Task.Run(() => RefreshLoopAsync(lifetime.Token), CancellationToken.None);
         transactionTask = Task.Run(() => TransactionLoopAsync(lifetime.Token), CancellationToken.None);
+        if (ProgramBus.IsOpen)
+        {
+            programBusTask = Task.Run(() => ProgramBusLoopAsync(lifetime.Token), CancellationToken.None);
+            _ = Task.Run(async () =>
+            {
+                try { await StartServiceLookupAsync("chess-arbiter/v1", lifetime.Token); }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    NodeState.AppendEvent($"CHESS_ARBITER_LOOKUP_FAIL {ex.GetType().Name}: {ex.Message}");
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    private static async Task ProgramBusLoopAsync(CancellationToken cancellationToken)
+    {
+        var consumerId = "android-node-" + nodeId;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var outbound = ProgramBus.ClaimOutbound(consumerId,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(), out var busError);
+            if (outbound is null)
+            {
+                if (busError.Length > 0) NodeState.AppendEvent($"PROGRAM_BUS_CLAIM_FAIL {busError}");
+                await Task.Delay(500, cancellationToken);
+                continue;
+            }
+
+            var peerIsValid = ProgramWireProtocol.IsValidToken(outbound.PeerNodeId);
+            var serialized = ProgramWireProtocol.TrySerialize(outbound.Message, out var wire, out var wireError);
+            if (!peerIsValid || !serialized)
+            {
+                var reason = wireError.Length > 0 ? wireError : "invalid peer node id";
+                ProgramBus.FailOutbound(outbound.Message.MessageId,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds(), reason, out _);
+                NodeState.AppendEvent($"PROGRAM_TX_REJECT id={outbound.Message.MessageId} {reason}");
+                continue;
+            }
+
+            try
+            {
+                var packet = BuildPacket(outbound.PeerNodeId, "DATA", "CHAT", wire, 5);
+                var delivered = await SubmitTransactionAsync(packet, cancellationToken);
+                ProgramBus.CompleteOutbound(outbound.Message.MessageId,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds(), out var completeError);
+                NodeState.AppendEvent($"PROGRAM_TX id={outbound.Message.MessageId} peer={outbound.PeerNodeId} " +
+                    $"command={outbound.Message.Command} immediate={(delivered ? 1 : 0)}");
+                if (completeError.Length > 0)
+                    NodeState.AppendEvent($"PROGRAM_BUS_COMPLETE_FAIL id={outbound.Message.MessageId} {completeError}");
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                ProgramBus.FailOutbound(outbound.Message.MessageId,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ex.Message, out _);
+                NodeState.AppendEvent($"PROGRAM_TX_FAIL id={outbound.Message.MessageId} {ex.GetType().Name}: {ex.Message}");
+            }
+        }
     }
 
     private static void StartListener()
@@ -1519,6 +1605,23 @@ internal static class AndroidNodeTransport
         {
             if (string.Equals(packet.To, nodeId, StringComparison.OrdinalIgnoreCase))
             {
+                if (ProgramWireProtocol.IsProgramWire(packet.Payload))
+                {
+                    if (!ProgramWireProtocol.TryParse(packet.Payload, out var programMessage, out var parseError))
+                    {
+                        NodeState.AppendEvent($"PROGRAM_RX_REJECT from={packet.From} {parseError}");
+                        return;
+                    }
+                    if (!ProgramBus.EnqueueInbound(programMessage, packet.From,
+                            DateTimeOffset.UtcNow.ToUnixTimeSeconds(), out var enqueueError))
+                    {
+                        NodeState.AppendEvent($"PROGRAM_RX_FAIL id={programMessage.MessageId} {enqueueError}");
+                        return;
+                    }
+                    NodeState.AppendEvent($"PROGRAM_RX id={programMessage.MessageId} peer={packet.From} " +
+                        $"program={programMessage.ProgramId} command={programMessage.Command} kind={programMessage.Kind}");
+                    return;
+                }
                 NodeState.AppendEvent($"MESSAGE from {packet.From} {packet.Payload}");
                 NodeState.AppendEvent($"DELIVER {packet.Id} from {packet.From}");
             }
@@ -1766,6 +1869,10 @@ internal static class AndroidNodeTransport
             _ => new ConcurrentDictionary<string, ServiceLookupResponse>(StringComparer.OrdinalIgnoreCase));
         results.TryAdd(response.ProviderNodeId, response);
         NodeState.SaveSuggestedPeers($"{response.ProviderNodeId} {response.Ip} {response.Port}", sender.NodeId);
+        if (ProgramBus.IsOpen && !ProgramBus.PublishService(response.Capability,
+                response.ProviderNodeId, response.Ip, response.Port,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(), out var busError))
+            NodeState.AppendEvent($"PROGRAM_SERVICE_PUBLISH_FAIL provider={response.ProviderNodeId} {busError}");
         NodeState.AppendEvent($"SERVICE_LOOKUP_RESULT query={response.QueryId} capability={response.Capability} provider={response.ProviderNodeId} endpoint={response.Ip}:{response.Port} observer={response.ObserverNodeId}");
     }
 

@@ -33,4 +33,26 @@ Check(!ServiceLookupProtocol.TryParseResponse(
     response.Serialize().Replace("port=40127", "port=70000", StringComparison.Ordinal), out _),
     "invalid port accepted");
 
-Console.WriteLine("All Android service lookup protocol tests passed");
+var programMessage = new ProgramWireMessage(
+    "chess-test-001", "chess", "move", "request", "correlation-1", "game-1", "2.Qd1\nПривет");
+Check(ProgramWireProtocol.TrySerialize(programMessage, out var wire, out var wireError), wireError);
+Check(ProgramWireProtocol.TryParse(wire, out var parsedProgramMessage, out var parseError), parseError);
+Check(parsedProgramMessage == programMessage, "program wire round trip differs");
+var payloadSize = System.Text.Encoding.UTF8.GetByteCount(programMessage.Payload);
+Check(!ProgramWireProtocol.TryParse(wire.Replace($"payload_size={payloadSize}", "payload_size=1", StringComparison.Ordinal),
+    out _, out _), "invalid program payload size accepted");
+
+var temporaryBus = Path.Combine(Path.GetTempPath(), "nodes-android-program-bus-" + Guid.NewGuid().ToString("N") + ".sqlite");
+using (var bus = new NodeProgramBus())
+{
+    Check(bus.Open(temporaryBus, out var openError), openError);
+    Check(bus.PublishRuntimeValue("local-node-id", request.OriginNodeId, 123456, out var runtimeError), runtimeError);
+    Check(bus.PublishService("chess-arbiter/v1", response.ProviderNodeId, response.Ip, response.Port, 123456,
+        out var serviceError), serviceError);
+    Check(bus.EnqueueInbound(programMessage, response.ProviderNodeId, 123456, out var inboundError), inboundError);
+}
+File.Delete(temporaryBus);
+File.Delete(temporaryBus + "-wal");
+File.Delete(temporaryBus + "-shm");
+
+Console.WriteLine("All Android service lookup and program bus tests passed");
